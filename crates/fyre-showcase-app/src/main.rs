@@ -2,6 +2,7 @@
 //!
 //! Supports:
 //! - Default GPU-accelerated GPUI desktop window (`Application::new().with_assets(...)`)
+//!   with native macOS Menu Bar, Window Titlebar, keyboard shortcuts, and quit-on-close
 //! - `--route /path` or `--route=/path` (16 canonical showcase routes)
 //! - `--inspector` (starts with the 3-tab syntax-highlighted Source Inspector open)
 //! - `--check` (headless 16-route verification sweep)
@@ -15,10 +16,14 @@ use fyre_bridge::wire::{
     WireControlState, WireNodeKind, WireReader, WireSubtreeNode, WireWriter,
 };
 use fyre_bridge::{FyreNodeId, FyreNodeKind, FyreSubtreeNode};
-use fyre_gpui::GpuiModifierParser;
-use fyre_showcase_kit::{ShowcaseController, ShowcaseView, find_route, showcase_asset_source};
+use fyre_gpui::{FyreCopy, FyreCut, FyrePaste, FyreSelectAll, GpuiModifierParser};
+use fyre_showcase_kit::{
+    CloseWindow, GoBack, GoForward, Quit, ReloadRoute, ShowcaseController, ShowcaseView,
+    ToggleColorScheme, ToggleInspector, find_route, showcase_asset_source,
+};
 use gpui::{
-    AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size,
+    AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType,
+    TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 
 struct CliArgs {
@@ -111,7 +116,10 @@ fn run_benchmarks() -> ExitCode {
     // 3. 200-op incremental RenderCommit diff burst via crane-mock + FyreNodeStore
     let mut ctrl = ShowcaseController::new("/benchmark", false);
     let (burst_us, burst_ops) = ctrl.run_benchmark_burst();
-    println!("3. Atomic {burst_ops}-op RenderCommit burst:         {burst_us:>8.2} µs ({:.2} µs/op)", burst_us / burst_ops.max(1) as f64);
+    println!(
+        "3. Atomic {burst_ops}-op RenderCommit burst:         {burst_us:>8.2} µs ({:.2} µs/op)",
+        burst_us / burst_ops.max(1) as f64
+    );
 
     // 4. 2,000-depth iterative FYRE_WIRE_V1 SubtreeNode encode + decode round-trip
     let mut leaf = WireSubtreeNode {
@@ -146,7 +154,6 @@ fn run_benchmarks() -> ExitCode {
     let decoded = reader.read_subtree_node().expect("2000-depth decode must succeed");
     let wire_ms = t_wire.elapsed().as_secs_f64() * 1_000.0;
     assert_eq!(decoded.id, 1);
-    // Iterative drop check on FyreSubtreeNode too
     let _subtree_check = FyreSubtreeNode {
         id: FyreNodeId(1),
         kind: FyreNodeKind::Element,
@@ -195,14 +202,84 @@ fn main() -> ExitCode {
     let inspector_open = cli.inspector;
 
     Application::new().with_assets(showcase_asset_source()).run(move |cx| {
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-x", FyreCut, None),
+            KeyBinding::new("cmd-c", FyreCopy, None),
+            KeyBinding::new("cmd-v", FyrePaste, None),
+            KeyBinding::new("cmd-a", FyreSelectAll, None),
+            KeyBinding::new("cmd-i", ToggleInspector, None),
+            KeyBinding::new("cmd-shift-t", ToggleColorScheme, None),
+            KeyBinding::new("cmd-r", ReloadRoute, None),
+            KeyBinding::new("cmd-[", GoBack, None),
+            KeyBinding::new("cmd-]", GoForward, None),
+        ]);
+
+        cx.set_menus(vec![
+            Menu {
+                name: "Fyre GPUI".into(),
+                items: vec![
+                    MenuItem::os_submenu("Services", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Fyre GPUI", Quit),
+                ],
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![MenuItem::action("Close Window", CloseWindow)],
+            },
+            Menu {
+                name: "Edit".into(),
+                items: vec![
+                    MenuItem::os_action("Cut", FyreCut, OsAction::Cut),
+                    MenuItem::os_action("Copy", FyreCopy, OsAction::Copy),
+                    MenuItem::os_action("Paste", FyrePaste, OsAction::Paste),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Select All", FyreSelectAll, OsAction::SelectAll),
+                ],
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Toggle Source Inspector", ToggleInspector),
+                    MenuItem::action("Toggle Dark/Light Theme", ToggleColorScheme),
+                    MenuItem::separator(),
+                    MenuItem::action("Reload", ReloadRoute),
+                ],
+            },
+            Menu {
+                name: "History".into(),
+                items: vec![
+                    MenuItem::action("Back", GoBack),
+                    MenuItem::action("Forward", GoForward),
+                ],
+            },
+        ]);
+
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let route_clone = initial_route.clone();
         let _ = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.0), px(520.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Fyre GPUI Showcase".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|_cx| ShowcaseView::new(&route_clone, inspector_open)),
+            move |window, cx| {
+                cx.new(|cx| ShowcaseView::new_with_window(&route_clone, inspector_open, window, cx))
+            },
         );
         cx.activate(true);
     });

@@ -283,12 +283,13 @@ unsafe extern "C" fn zig_event_trampoline(
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` points to `EventSink` which outlives `CraneHostHandle` via field order.
-    let sink = unsafe { &*(ctx.cast::<EventSink>()) };
-    let bytes = unsafe { payload.as_slice() };
-    if let Ok(mut queue) = sink.events.lock() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ctx` points to `EventSink` which outlives `CraneHostHandle` via field order.
+        let sink = unsafe { &*(ctx.cast::<EventSink>()) };
+        let bytes = unsafe { payload.as_slice() };
+        let mut queue = sink.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.push_back(RawZigEvent { kind, tab_id, payload: bytes.to_vec() });
-    }
+    }));
 }
 
 unsafe extern "C" fn zig_dynamic_route_trampoline(
@@ -300,38 +301,43 @@ unsafe extern "C" fn zig_dynamic_route_trampoline(
     if ctx.is_null() {
         return CraneOwnedBytes::empty();
     }
-    let route_ctx = unsafe { &*(ctx.cast::<DynamicRouteCtx>()) };
-    let url_str = String::from_utf8_lossy(unsafe { url.as_slice() }).into_owned();
-    let profile = WireReader::new(unsafe { parsed_profile_wire.as_slice() })
-        .read_client_profile()
-        .map(|w| FyreClientProfile::from_wire_profile(&w))
-        .unwrap_or_default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let route_ctx = unsafe { &*(ctx.cast::<DynamicRouteCtx>()) };
+        let url_str = String::from_utf8_lossy(unsafe { url.as_slice() }).into_owned();
+        let profile = WireReader::new(unsafe { parsed_profile_wire.as_slice() })
+            .read_client_profile()
+            .map(|w| FyreClientProfile::from_wire_profile(&w))
+            .unwrap_or_default();
 
-    let (outcome, ret) = match (route_ctx.handler)(&profile) {
-        FyreRouteResponse::Ok { body, .. } => {
-            let preprocessed = preprocess_vml_for_zig(&body);
-            let bytes = ffi::alloc_crane_bytes(preprocessed.as_bytes());
-            (DynamicRouteOutcome::Ok { url: url_str, preprocessed_vml: preprocessed }, bytes)
-        }
-        FyreRouteResponse::NotFound { message } => {
-            (DynamicRouteOutcome::Error { status_code: 404, message }, CraneOwnedBytes::empty())
-        }
-        FyreRouteResponse::ServiceUnavailable { message } => {
-            (DynamicRouteOutcome::Error { status_code: 503, message }, CraneOwnedBytes::empty())
-        }
-        FyreRouteResponse::HttpError { status_code, message } => {
-            (DynamicRouteOutcome::Error { status_code, message }, CraneOwnedBytes::empty())
-        }
-    };
-    if let Ok(mut guard) = route_ctx.outcome_sink.lock() {
+        let (outcome, ret) = match (route_ctx.handler)(&profile) {
+            FyreRouteResponse::Ok { body, .. } => {
+                let preprocessed = preprocess_vml_for_zig(&body);
+                let bytes = ffi::alloc_crane_bytes(preprocessed.as_bytes());
+                (DynamicRouteOutcome::Ok { url: url_str, preprocessed_vml: preprocessed }, bytes)
+            }
+            FyreRouteResponse::NotFound { message } => {
+                (DynamicRouteOutcome::Error { status_code: 404, message }, CraneOwnedBytes::empty())
+            }
+            FyreRouteResponse::ServiceUnavailable { message } => {
+                (DynamicRouteOutcome::Error { status_code: 503, message }, CraneOwnedBytes::empty())
+            }
+            FyreRouteResponse::HttpError { status_code, message } => {
+                (DynamicRouteOutcome::Error { status_code, message }, CraneOwnedBytes::empty())
+            }
+        };
+        let mut guard =
+            route_ctx.outcome_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(outcome);
-    }
-    ret
+        ret
+    }))
+    .unwrap_or_else(|_| CraneOwnedBytes::empty())
 }
 
 unsafe extern "C" fn destroy_dynamic_route_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
-        unsafe { drop(Box::from_raw(ctx.cast::<DynamicRouteCtx>())) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(ctx.cast::<DynamicRouteCtx>()));
+        }));
     }
 }
 
@@ -339,13 +345,18 @@ unsafe extern "C" fn zig_probe_trampoline(ctx: *mut c_void, stmt: CraneBytes) ->
     if ctx.is_null() {
         return false;
     }
-    let probe_ctx = unsafe { &*(ctx.cast::<ProbeCtx>()) };
-    std::str::from_utf8(unsafe { stmt.as_slice() }).is_ok_and(|t| (probe_ctx.probe)(t))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let probe_ctx = unsafe { &*(ctx.cast::<ProbeCtx>()) };
+        std::str::from_utf8(unsafe { stmt.as_slice() }).is_ok_and(|t| (probe_ctx.probe)(t))
+    }))
+    .unwrap_or(false)
 }
 
 unsafe extern "C" fn destroy_probe_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
-        unsafe { drop(Box::from_raw(ctx.cast::<ProbeCtx>())) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(ctx.cast::<ProbeCtx>()));
+        }));
     }
 }
 
@@ -358,25 +369,30 @@ unsafe extern "C" fn zig_capability_trampoline(
     if ctx.is_null() {
         return CraneOwnedBytes::empty();
     }
-    let hook_ctx = unsafe { &*(ctx.cast::<CapabilityHookCtx>()) };
-    let cap_id = String::from_utf8_lossy(unsafe { capability_id.as_slice() });
-    let meth = String::from_utf8_lossy(unsafe { method.as_slice() });
-    let payload = String::from_utf8_lossy(unsafe { payload_json.as_slice() });
-    let json = match (hook_ctx.hook)(&cap_id, &meth, &payload) {
-        Ok(res) => res,
-        Err(err) => {
-            let mut out = String::from("{\"error\":");
-            crate::json::write_json_string(&mut out, &err);
-            out.push('}');
-            out
-        }
-    };
-    ffi::alloc_crane_bytes(json.as_bytes())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let hook_ctx = unsafe { &*(ctx.cast::<CapabilityHookCtx>()) };
+        let cap_id = String::from_utf8_lossy(unsafe { capability_id.as_slice() });
+        let meth = String::from_utf8_lossy(unsafe { method.as_slice() });
+        let payload = String::from_utf8_lossy(unsafe { payload_json.as_slice() });
+        let json = match (hook_ctx.hook)(&cap_id, &meth, &payload) {
+            Ok(res) => res,
+            Err(err) => {
+                let mut out = String::from("{\"error\":");
+                crate::json::write_json_string(&mut out, &err);
+                out.push('}');
+                out
+            }
+        };
+        ffi::alloc_crane_bytes(json.as_bytes())
+    }))
+    .unwrap_or_else(|_| ffi::alloc_crane_bytes(b"{\"error\":\"capability callback panicked\"}"))
 }
 
 unsafe extern "C" fn destroy_capability_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
-        unsafe { drop(Box::from_raw(ctx.cast::<CapabilityHookCtx>())) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(ctx.cast::<CapabilityHookCtx>()));
+        }));
     }
 }
 
@@ -390,24 +406,29 @@ unsafe extern "C" fn zig_native_function_trampoline(
     if ctx.is_null() {
         return CraneOwnedBytes::empty();
     }
-    let hook_ctx = unsafe { &*(ctx.cast::<NativeFunctionHookCtx>()) };
-    let name = String::from_utf8_lossy(unsafe { fn_name.as_slice() });
-    let arg = String::from_utf8_lossy(unsafe { arg_json.as_slice() });
-    let json = match (hook_ctx.hook)(FyreTabId(tab_id), FyreNodeId(node_id), &name, &arg) {
-        Ok(res) => res,
-        Err(err) => {
-            let mut out = String::from("{\"error\":");
-            crate::json::write_json_string(&mut out, &err);
-            out.push('}');
-            out
-        }
-    };
-    ffi::alloc_crane_bytes(json.as_bytes())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let hook_ctx = unsafe { &*(ctx.cast::<NativeFunctionHookCtx>()) };
+        let name = String::from_utf8_lossy(unsafe { fn_name.as_slice() });
+        let arg = String::from_utf8_lossy(unsafe { arg_json.as_slice() });
+        let json = match (hook_ctx.hook)(FyreTabId(tab_id), FyreNodeId(node_id), &name, &arg) {
+            Ok(res) => res,
+            Err(err) => {
+                let mut out = String::from("{\"error\":");
+                crate::json::write_json_string(&mut out, &err);
+                out.push('}');
+                out
+            }
+        };
+        ffi::alloc_crane_bytes(json.as_bytes())
+    }))
+    .unwrap_or_else(|_| ffi::alloc_crane_bytes(b"{\"error\":\"native function callback panicked\"}"))
 }
 
 unsafe extern "C" fn destroy_native_fn_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
-        unsafe { drop(Box::from_raw(ctx.cast::<NativeFunctionHookCtx>())) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(ctx.cast::<NativeFunctionHookCtx>()));
+        }));
     }
 }
 

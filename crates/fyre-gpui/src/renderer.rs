@@ -1,31 +1,37 @@
 //! Pure composable GPUI `AnyElement` / `Div` tree renderer for all 57 built-in exact
 //! PascalCase GPUI VML elements, custom fault-isolated views (`FYRE-VIEW-001`),
-//! transparent unknown-tag fallbacks (`FYRE-TAG-001`/`002`), live `GeometrySnapshot`
-//! prepaint bounds measurement via `gpui::canvas`, `FocusHandle`, `ScrollHandle`,
-//! `gpui::uniform_list`, `gpui::img`, `gpui::svg`, modal sheets/covers, FIFO dialogs,
-//! and 4-tier lifecycle overlays (`SPEC.md` §5, §9, §10).
+//! transparent unknown-tag fallbacks (`FYRE-TAG-001`/`002`), zero-copy `&FyreNodeStore`
+//! traversal, live `GeometrySnapshot` prepaint bounds measurement via `gpui::canvas`,
+//! `FocusHandle`, `ScrollHandle`, `gpui::uniform_list`, smooth `with_animation` transitions,
+//! modal sheets/covers preserving background DOM, editable FIFO prompt dialogs, and
+//! 4-tier lifecycle overlays (`SPEC.md` §5, §9, §10).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use fyre_bridge::{
-    FyreColorScheme, FyreControlState, FyreDiagnostic, FyreDialogKind, FyreDialogResponse,
-    FyreHost, FyreInputEvent, FyreInteractionStates, FyreLifecyclePresentation, FyreNodeId,
+    FyreColorScheme, FyreControlState, FyreDiagnostic, FyreDiagnosticLog, FyreDialogKind,
+    FyreDialogResponse, FyreHost, FyreInputEvent, FyreLifecyclePresentation, FyreNodeId,
     FyreNodeKind, FyreRect, FyreScrollAnchor, FyreScrollMetrics, FyreTabId, GeometrySnapshot,
     LocalVmlMockHost, diag_codes,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, fill, img, px, svg, uniform_list,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context,
+    ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowAppearance, canvas, div, fill, px, uniform_list,
 };
 
-use crate::engine::FyreEngine;
-use crate::media::AsyncImagePhase;
-use crate::modifiers::{GpuiResolvedStyle, parse_color_str};
+use crate::controls::{
+    SliderDragState, TextInputState, render_form_control_leaf, render_interactive_text_input,
+};
+use crate::engine::{FyreEngine, FyreTabSession};
+use crate::media::{AsyncImagePhase, FyreImageLoader};
+use crate::media_shapes::{render_async_image_fallback, render_media_and_shape_leaf};
+use crate::modifiers::{GpuiModifierParser, GpuiResolvedStyle};
 use crate::navigation::ActiveModalPresentation;
-use crate::registry::{CustomViewContext, TagLookupResult};
+use crate::registry::{CustomViewContext, FyreElementRegistry, TagLookupResult};
 use crate::safe_attributes::SafeAttributes;
 use crate::store::{FyreNode, FyreNodeStore, PendingScrollRequest};
 
@@ -121,12 +127,60 @@ impl Default for FyreRenderCallbacks {
     }
 }
 
-/// Persistent per-node GPUI `FocusHandle` and `ScrollHandle` cache maintained across frames.
+/// Snapshot of animated box style properties for smooth GPUI `with_animation` transitions.
+#[derive(Debug, Clone, Copy)]
+pub struct AnimVisualSnapshot {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub bg: Option<Hsla>,
+    pub rounded: Option<f32>,
+}
+
+impl AnimVisualSnapshot {
+    fn from_style(style: &GpuiResolvedStyle) -> Self {
+        Self {
+            width: style.w.map(|l| l.to_px_f32()),
+            height: style.h.map(|l| l.to_px_f32()),
+            bg: style.bg,
+            rounded: style.rounded.map(|l| l.to_px_f32()),
+        }
+    }
+
+    fn differs_from(&self, other: &Self) -> bool {
+        let f_diff = |a: Option<f32>, b: Option<f32>| match (a, b) {
+            (Some(x), Some(y)) => (x - y).abs() > 0.5,
+            (None, None) => false,
+            _ => true,
+        };
+        f_diff(self.width, other.width)
+            || f_diff(self.height, other.height)
+            || f_diff(self.rounded, other.rounded)
+            || self.bg != other.bg
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimTransitionState {
+    pub from: AnimVisualSnapshot,
+    pub to: AnimVisualSnapshot,
+    pub generation: u64,
+}
+
+/// Persistent per-node GPUI `FocusHandle`, `ScrollHandle`, text-input cursor state, slider drag
+/// state, picker dropdown state, and animation transition snapshots — automatically pruned on
+/// node unmount/navigation so handles never leak.
 #[derive(Default)]
 pub struct GpuiHandleCache {
     pub focus_handles: HashMap<FyreNodeId, FocusHandle>,
     pub scroll_handles: HashMap<FyreNodeId, ScrollHandle>,
-    pub dialog_prompt_drafts: HashMap<u64, String>,
+    pub text_inputs: HashMap<FyreNodeId, Arc<Mutex<TextInputState>>>,
+    pub slider_drags: HashMap<FyreNodeId, Arc<Mutex<SliderDragState>>>,
+    pub open_picker: Arc<Mutex<Option<FyreNodeId>>>,
+    pub dialog_prompt_drafts: HashMap<u64, Arc<Mutex<TextInputState>>>,
+    pub dialog_prompt_focus: HashMap<u64, FocusHandle>,
+    pub anim_transitions: HashMap<String, AnimTransitionState>,
+    pub searchable_inputs: HashMap<FyreNodeId, Arc<Mutex<TextInputState>>>,
+    pub searchable_focus: HashMap<FyreNodeId, FocusHandle>,
 }
 
 impl GpuiHandleCache {
@@ -136,6 +190,98 @@ impl GpuiHandleCache {
 
     pub fn scroll_handle(&mut self, node_id: FyreNodeId) -> ScrollHandle {
         self.scroll_handles.entry(node_id).or_default().clone()
+    }
+
+    pub fn text_input_state(
+        &mut self,
+        node_id: FyreNodeId,
+        committed_value: &str,
+    ) -> Arc<Mutex<TextInputState>> {
+        let entry = self
+            .text_inputs
+            .entry(node_id)
+            .or_insert_with(|| Arc::new(Mutex::new(TextInputState::new(committed_value.to_owned()))));
+        {
+            let mut st = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.sync_external(committed_value);
+        }
+        Arc::clone(entry)
+    }
+
+    pub fn slider_drag_state(&mut self, node_id: FyreNodeId) -> Arc<Mutex<SliderDragState>> {
+        Arc::clone(
+            self.slider_drags
+                .entry(node_id)
+                .or_insert_with(|| Arc::new(Mutex::new(SliderDragState::default()))),
+        )
+    }
+
+    pub fn prompt_input_state(
+        &mut self,
+        dialog_id: u64,
+        default_text: &str,
+    ) -> Arc<Mutex<TextInputState>> {
+        Arc::clone(self.dialog_prompt_drafts.entry(dialog_id).or_insert_with(|| {
+            Arc::new(Mutex::new(TextInputState::new(default_text.to_owned())))
+        }))
+    }
+
+    pub fn prompt_focus_handle(&mut self, dialog_id: u64, cx: &mut App) -> (FocusHandle, bool) {
+        let mut newly_created = false;
+        let fh = self
+            .dialog_prompt_focus
+            .entry(dialog_id)
+            .or_insert_with(|| {
+                newly_created = true;
+                cx.focus_handle()
+            })
+            .clone();
+        (fh, newly_created)
+    }
+
+    pub fn searchable_input(
+        &mut self,
+        node_id: FyreNodeId,
+        initial: &str,
+        cx: &mut App,
+    ) -> (Arc<Mutex<TextInputState>>, FocusHandle) {
+        let st = Arc::clone(self.searchable_inputs.entry(node_id).or_insert_with(|| {
+            Arc::new(Mutex::new(TextInputState::new(initial.to_owned())))
+        }));
+        {
+            let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.sync_external(initial);
+        }
+        let fh = self
+            .searchable_focus
+            .entry(node_id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        (st, fh)
+    }
+
+    /// Prunes all handles for nodes that have been unmounted or replaced on navigation/reset.
+    pub fn prune(&mut self, store: &FyreNodeStore, active_dialog_id: Option<u64>) {
+        let live = store.nodes();
+        self.focus_handles.retain(|id, _| live.contains_key(id));
+        self.scroll_handles.retain(|id, _| live.contains_key(id));
+        self.text_inputs.retain(|id, _| live.contains_key(id));
+        self.slider_drags.retain(|id, _| live.contains_key(id));
+        self.searchable_inputs.retain(|id, _| live.contains_key(id));
+        self.searchable_focus.retain(|id, _| live.contains_key(id));
+        {
+            let mut open = self
+                .open_picker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pid) = *open
+                && !live.contains_key(&pid)
+            {
+                *open = None;
+            }
+        }
+        self.dialog_prompt_drafts.retain(|&id, _| Some(id) == active_dialog_id);
+        self.dialog_prompt_focus.retain(|&id, _| Some(id) == active_dialog_id);
     }
 
     /// Processes queued `RenderOp::ScrollTo` and `RenderOp::ScrollIntoView` commands on live
@@ -152,13 +298,16 @@ impl GpuiHandleCache {
                     #[allow(clippy::cast_possible_truncation)]
                     handle.set_offset(Point::new(px(-(x as f32)), px(-(y as f32))));
                     let bounds = handle.bounds();
+                    let max_off = handle.max_offset();
                     geometry.update_scroll(
                         node_id,
                         FyreScrollMetrics {
                             offset_x: x,
                             offset_y: y,
-                            content_width: f64::from(f32::from(bounds.size.width)),
-                            content_height: f64::from(f32::from(bounds.size.height)),
+                            content_width: f64::from(f32::from(bounds.size.width + max_off.width)),
+                            content_height: f64::from(f32::from(
+                                bounds.size.height + max_off.height,
+                            )),
                             viewport_width: f64::from(f32::from(bounds.size.width)),
                             viewport_height: f64::from(f32::from(bounds.size.height)),
                         },
@@ -175,13 +324,16 @@ impl GpuiHandleCache {
                     }
                     let offset = handle.offset();
                     let bounds = handle.bounds();
+                    let max_off = handle.max_offset();
                     geometry.update_scroll(
                         node_id,
                         FyreScrollMetrics {
                             offset_x: f64::from(-f32::from(offset.x)),
                             offset_y: f64::from(-f32::from(offset.y)),
-                            content_width: f64::from(f32::from(bounds.size.width)),
-                            content_height: f64::from(f32::from(bounds.size.height)),
+                            content_width: f64::from(f32::from(bounds.size.width + max_off.width)),
+                            content_height: f64::from(f32::from(
+                                bounds.size.height + max_off.height,
+                            )),
                             viewport_width: f64::from(f32::from(bounds.size.width)),
                             viewport_height: f64::from(f32::from(bounds.size.height)),
                         },
@@ -192,9 +344,87 @@ impl GpuiHandleCache {
     }
 }
 
-/// Composes a complete live GPUI [`AnyElement`] tree for `tab_id` inside `engine`,
-/// including modal sheets/covers, FIFO alert/confirm/prompt dialogs, non-blocking error banners,
-/// 4-tier lifecycle overlays/replaces, and live `GeometrySnapshot` measurement canvases.
+/// Borrowed runtime context passed down the zero-copy render recursion.
+struct RenderCtx<'a> {
+    tab_id: FyreTabId,
+    session_ref: &'a FyreTabSession,
+    registry: &'a Arc<RwLock<FyreElementRegistry>>,
+    modifier_parser: &'a Arc<GpuiModifierParser>,
+    image_loader: &'a Arc<FyreImageLoader>,
+    diagnostics: &'a mut FyreDiagnosticLog,
+    geometry: &'a Arc<GeometrySnapshot>,
+    handles: &'a mut GpuiHandleCache,
+    callbacks: &'a FyreRenderCallbacks,
+    palette: GpuiThemePalette,
+    reduced_motion: bool,
+}
+
+impl RenderCtx<'_> {
+    fn resolve_style(
+        &mut self,
+        node_id: FyreNodeId,
+        tag_name: &str,
+        resolved_styles: &[String],
+        inline_style: Option<&str>,
+        attrs: &BTreeMap<String, String>,
+    ) -> GpuiResolvedStyle {
+        let mut stmts: Vec<String> = resolved_styles.to_vec();
+        if stmts.is_empty()
+            && let Some(raw) = inline_style
+            && !raw.trim().is_empty()
+        {
+            stmts.push(raw.to_owned());
+        }
+        if stmts.is_empty() {
+            return GpuiResolvedStyle::default();
+        }
+        let (style, diags) = {
+            let reg =
+                self.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let modifier_gen = reg.modifier_generation();
+            self.modifier_parser.resolve_statements(
+                node_id,
+                tag_name,
+                &stmts,
+                attrs,
+                reg.custom_modifiers(),
+                modifier_gen,
+            )
+        };
+        for d in diags {
+            self.diagnostics.record(d);
+        }
+        style
+    }
+}
+
+/// Native GPUI hover tooltip view created lazily when the user hovers a `<Tooltip>` target.
+struct FyreTooltipView {
+    text: String,
+    palette: GpuiThemePalette,
+}
+
+impl Render for FyreTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(self.palette.surface_bg)
+            .border_1()
+            .border_color(self.palette.border)
+            .rounded(px(6.0))
+            .shadow_md()
+            .text_size(px(12.0))
+            .text_color(self.palette.text_primary)
+            .child(self.text.clone())
+    }
+}
+
+/// Composes a complete live GPUI [`AnyElement`] tree for `tab_id` inside `engine` by borrowing
+/// `&FyreNodeStore` directly (ZERO per-frame `export_subtree` / DOM deep-clone!), including
+/// real Sheet/FullScreenCover modals preserving background DOM, editable FIFO dialogs,
+/// non-blocking error banners, 4-tier lifecycle overlays, and live `GeometrySnapshot` bounds.
+#[allow(clippy::too_many_lines)]
 pub fn render_tab_tree<H: FyreHost>(
     engine: &mut FyreEngine<H>,
     tab_id: FyreTabId,
@@ -203,15 +433,7 @@ pub fn render_tab_tree<H: FyreHost>(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let scheme = engine.host().client_profile().color_scheme;
-    let palette = GpuiThemePalette::for_scheme(scheme);
-
-    // Flush any newly loaded remote web fonts into GPUI's live text system (`cx.text_system().add_fonts`).
-    if let Ok(mut fonts) = engine.font_registry().lock() {
-        let _ = fonts.flush_to_gpui(cx);
-    }
-
-    let Some(session_check) = engine.session_mut(tab_id) else {
+    let Some(parts) = engine.render_parts_mut(tab_id) else {
         engine.diagnostics_mut().record(FyreDiagnostic::warning(
             diag_codes::ENV_DETACHED,
             format!("Rendered Fyre view outside an active session for {tab_id}."),
@@ -219,17 +441,31 @@ pub fn render_tab_tree<H: FyreHost>(
         return div().into_any_element();
     };
 
-    let geometry = Arc::clone(&session_check.geometry);
-    let pending_scrolls = session_check.store.drain_scroll_requests();
+    // Flush newly loaded remote fonts + queued GPUI capability actions.
+    {
+        let mut fonts =
+            parts.font_registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = fonts.flush_to_gpui(cx);
+    }
+    {
+        let caps = parts.capabilities.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        caps.flush_gpui_actions(cx);
+    }
+
+    let palette = GpuiThemePalette::for_scheme(parts.color_scheme);
+    let geometry = Arc::clone(&parts.session.geometry);
+    let pending_scrolls = parts.session.store.drain_scroll_requests();
     handles.apply_pending_scrolls(pending_scrolls, &geometry);
 
-    let is_frozen = session_check.navigation.is_rendering_frozen_snapshot();
-    let effective_lifecycle = session_check.effective_lifecycle_presentation();
-    let active_lifecycle_tpl = session_check.active_lifecycle.as_ref().map(|(t, _)| t.clone());
-    let active_modal = session_check.navigation.active_modal().cloned();
-    let active_dialog = session_check.navigation.active_dialog().cloned();
-    let error_banner = session_check.navigation.error_banner().cloned();
-    let focused_node = session_check.store.focused_node_id();
+    let active_dialog = parts.session.navigation.active_dialog().cloned();
+    handles.prune(&parts.session.store, active_dialog.as_ref().map(|d| d.id));
+
+    let is_frozen = parts.session.navigation.is_rendering_frozen_snapshot();
+    let effective_lifecycle = parts.session.effective_lifecycle_presentation();
+    let active_lifecycle_tpl = parts.session.active_lifecycle.as_ref().map(|(t, _)| t.clone());
+    let active_modal = parts.session.navigation.active_modal().cloned();
+    let error_banner = parts.session.navigation.error_banner().cloned();
+    let focused_node = parts.session.store.focused_node_id();
 
     // Sync programmatic `RenderOp::SetFocus` onto GPUI's `FocusHandle` (`SPEC.md` §10.4).
     if let Some(focus_id) = focused_node {
@@ -239,26 +475,54 @@ pub fn render_tab_tree<H: FyreHost>(
         }
     }
 
-    // 1. Render primary body (or frozen back-stack snapshot if active).
+    // Reborrow `parts.session` immutably now that scroll drain & pruning are done -> zero-copy!
+    let session_ref: &FyreTabSession = &*parts.session;
+    let mut rctx = RenderCtx {
+        tab_id,
+        session_ref,
+        registry: parts.registry,
+        modifier_parser: parts.modifier_parser,
+        image_loader: parts.image_loader,
+        diagnostics: parts.diagnostics,
+        geometry: &geometry,
+        handles,
+        callbacks,
+        palette,
+        reduced_motion: parts.reduced_motion,
+    };
+
     let mut root_container = div()
         .relative()
         .flex()
         .flex_col()
-        .size_full()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
         .bg(palette.canvas_bg)
         .text_color(palette.text_primary);
 
-    let body_el = if is_frozen {
-        if let Some(snap) = engine
-            .session(tab_id)
-            .and_then(|s| s.navigation.active_frozen_snapshot().cloned())
-        {
+    // 1. Primary body:
+    //    - If a Sheet/FullScreenCover modal is active AND we preserved the underlying page in
+    //      `modal_background_store`, render the preserved background DOM underneath the modal!
+    //    - If rendering a frozen back-stack snapshot, render that frozen snapshot.
+    //    - Otherwise borrow `&session_ref.store` directly with ZERO cloning!
+    let body_el = if active_modal.is_some()
+        && let Some(ref bg_store) = session_ref.modal_background_store
+        && let Some(bg_root) = bg_store.root_id()
+    {
+        let mut z = 1i64;
+        render_node_recursive(&mut rctx, bg_store, bg_root, true, false, &mut z, window, cx)
+    } else if is_frozen {
+        if let Some(snap) = session_ref.navigation.active_frozen_snapshot() {
             let mut frozen_store = FyreNodeStore::new();
             let commit = fyre_bridge::RenderCommit {
                 tab_id,
                 revision: 1,
                 timestamp_ns: 0,
-                ops: vec![fyre_bridge::RenderOp::ReplaceRoot { root: snap.root }],
+                ops: vec![fyre_bridge::RenderOp::ReplaceRoot { root: snap.root.clone() }],
                 style_table: Vec::new(),
                 diagnostics: Vec::new(),
             };
@@ -266,14 +530,9 @@ pub fn render_tab_tree<H: FyreHost>(
             if let Some(rid) = frozen_store.root_id() {
                 let mut z = 1i64;
                 render_node_recursive(
-                    engine,
-                    tab_id,
+                    &mut rctx,
                     &frozen_store,
                     rid,
-                    &geometry,
-                    handles,
-                    callbacks,
-                    palette,
                     true,
                     false,
                     &mut z,
@@ -286,47 +545,34 @@ pub fn render_tab_tree<H: FyreHost>(
         } else {
             div().into_any_element()
         }
-    } else if let Some(root_id) = engine.session(tab_id).and_then(|s| s.store.root_id()) {
-        // Clone store snapshot reference cleanly by reading out tree into a local store?
-        // To keep borrow splitting clean and zero-copy for nodes, export or pass store via snapshot.
-        let tree_snap = engine
-            .session(tab_id)
-            .and_then(|s| s.store.export_subtree(root_id));
-        if let Some(sub) = tree_snap {
-            let mut local_store = FyreNodeStore::new();
-            let commit = fyre_bridge::RenderCommit {
-                tab_id,
-                revision: 1,
-                timestamp_ns: 0,
-                ops: vec![fyre_bridge::RenderOp::ReplaceRoot { root: sub }],
-                style_table: Vec::new(),
-                diagnostics: Vec::new(),
-            };
-            let _ = local_store.apply_commit(&commit, None);
-            let mut z = 1i64;
-            render_node_recursive(
-                engine,
-                tab_id,
-                &local_store,
-                root_id,
-                &geometry,
-                handles,
-                callbacks,
-                palette,
-                false,
-                false,
-                &mut z,
-                window,
-                cx,
-            )
-        } else {
-            div().into_any_element()
-        }
+    } else if let Some(root_id) = session_ref.store.root_id() {
+        let mut z = 1i64;
+        render_node_recursive(
+            &mut rctx,
+            &session_ref.store,
+            root_id,
+            false,
+            false,
+            &mut z,
+            window,
+            cx,
+        )
     } else {
         div().into_any_element()
     };
 
-    root_container = root_container.child(div().flex_1().flex().flex_col().size_full().child(body_el));
+    root_container = root_container.child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(body_el),
+    );
 
     // 2. Non-blocking navigation error banner (`SPEC.md` §9.1).
     if let Some(banner) = error_banner {
@@ -389,9 +635,11 @@ pub fn render_tab_tree<H: FyreHost>(
         );
     }
 
-    // 3. Distinct `sheet` vs `fullScreenCover` modal presentations (`SPEC.md` §9.2).
+    // 3. Distinct `sheet` vs `fullScreenCover` modal presentations (`SPEC.md` §9.2),
+    //    rendering the ACTUAL modal VML tree from `&session_ref.store` (never empty placeholders!).
     if let Some(modal) = active_modal {
         let on_dismiss = Arc::clone(&callbacks.on_dismiss_modal);
+        let on_dismiss_backdrop = Arc::clone(&callbacks.on_dismiss_modal);
         let (is_cover, title, url) = match modal {
             ActiveModalPresentation::Sheet { url, title, .. } => {
                 (false, title.unwrap_or_else(|| "Sheet".to_owned()), url)
@@ -400,14 +648,29 @@ pub fn render_tab_tree<H: FyreHost>(
                 (true, title.unwrap_or_else(|| "Full Screen Cover".to_owned()), url)
             }
         };
+
+        let modal_body = if let Some(modal_root) = session_ref.store.root_id() {
+            let mut z = 500i64;
+            render_node_recursive(
+                &mut rctx,
+                &session_ref.store,
+                modal_root,
+                false,
+                false,
+                &mut z,
+                window,
+                cx,
+            )
+        } else {
+            div().text_color(palette.text_muted).child(url.clone()).into_any_element()
+        };
+
         let modal_el = if is_cover {
             div()
                 .absolute()
                 .inset_0()
                 .flex()
                 .flex_col()
-                .p(px(24.0))
-                .gap(px(16.0))
                 .bg(palette.canvas_bg)
                 .child(
                     div()
@@ -415,66 +678,140 @@ pub fn render_tab_tree<H: FyreHost>(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(20.0)).font_weight(FontWeight::BOLD).child(title))
+                        .px(px(20.0))
+                        .py(px(12.0))
+                        .bg(palette.surface_bg)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("FullScreenCover · {url}")),
+                                ),
+                        )
                         .child(
                             div()
                                 .id(ElementId::Name("fyre-cover-close".into()))
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .bg(palette.surface_alt)
+                                .border_1()
+                                .border_color(palette.border)
                                 .rounded(px(6.0))
                                 .cursor_pointer()
                                 .on_click(move |_, w, cx| on_dismiss(tab_id, w, cx))
                                 .child("Close"),
                         ),
                 )
-                .child(div().text_color(palette.text_muted).child(format!("FullScreenCover · {url}")))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(modal_body),
+                )
+                .into_any_element()
         } else {
             div()
+                .id(ElementId::Name("fyre-sheet-backdrop".into()))
                 .absolute()
                 .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(px(24.0))
                 .bg(Hsla::from(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.55 }))
+                .on_click(move |_, w, cx| on_dismiss_backdrop(tab_id, w, cx))
                 .child(
                     div()
+                        .id(ElementId::Name("fyre-sheet-card".into()))
                         .flex()
                         .flex_col()
-                        .w(px(520.0))
-                        .p(px(20.0))
-                        .gap(px(12.0))
+                        .w(px(640.0))
+                        .max_w_full()
+                        .h(px(460.0))
+                        .max_h_full()
                         .bg(palette.surface_bg)
                         .border_1()
                         .border_color(palette.border)
                         .rounded(px(12.0))
                         .shadow_xl()
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .px(px(16.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(16.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(title),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(palette.text_muted)
+                                                .child(format!("Sheet · {url}")),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .id(ElementId::Name("fyre-sheet-close".into()))
                                         .px(px(10.0))
                                         .py(px(4.0))
-                                        .bg(palette.surface_alt)
+                                        .bg(palette.accent)
+                                        .text_color(palette.accent_text)
                                         .rounded(px(6.0))
                                         .cursor_pointer()
                                         .on_click(move |_, w, cx| on_dismiss(tab_id, w, cx))
                                         .child("Done"),
                                 ),
                         )
-                        .child(div().text_color(palette.text_muted).child(format!("Sheet · {url}"))),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .w_full()
+                                .min_h_0()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(modal_body),
+                        ),
                 )
+                .into_any_element()
         };
         root_container = root_container.child(modal_el);
     }
@@ -494,14 +831,9 @@ pub fn render_tab_tree<H: FyreHost>(
         let _ = tpl_store.apply_commit(&commit, None);
         let mut z = 1000i64;
         let tpl_el = render_node_recursive(
-            engine,
-            tab_id,
+            &mut rctx,
             &tpl_store,
             tpl_root_id,
-            &geometry,
-            handles,
-            callbacks,
-            palette,
             false,
             true,
             &mut z,
@@ -531,7 +863,8 @@ pub fn render_tab_tree<H: FyreHost>(
         root_container = root_container.child(wrapper);
     }
 
-    // 5. FIFO Pending Dialog (`alert` / `confirm` / `prompt`, `SPEC.md` §9.2).
+    // 5. FIFO Pending Dialog (`alert` / `confirm` / `prompt`, `SPEC.md` §9.2)
+    //    with a real interactive GPUI text input for `Prompt` dialogs!
     if let Some(dialog) = active_dialog {
         let req_id = dialog.id;
         let on_resp_ok = Arc::clone(&callbacks.on_dialog_respond);
@@ -543,13 +876,6 @@ pub fn render_tab_tree<H: FyreHost>(
                 ("Prompt", message.clone(), true, Some(default_text.clone()))
             }
         };
-        let draft = prompt_default.as_ref().map(|def| {
-            handles
-                .dialog_prompt_drafts
-                .entry(req_id)
-                .or_insert_with(|| def.clone())
-                .clone()
-        });
 
         let mut card = div()
             .flex()
@@ -563,19 +889,43 @@ pub fn render_tab_tree<H: FyreHost>(
             .rounded(px(12.0))
             .shadow_xl()
             .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child(title))
-            .child(div().text_color(palette.text_muted).child(msg));
+            .child(div().text_size(px(13.0)).text_color(palette.text_muted).child(msg));
 
-        if let Some(ref text_val) = draft {
-            card = card.child(
-                div()
-                    .p(px(8.0))
-                    .bg(palette.surface_alt)
-                    .border_1()
-                    .border_color(palette.border)
-                    .rounded(px(6.0))
-                    .child(text_val.clone()),
+        let prompt_state_opt = prompt_default.as_ref().map(|def| {
+            let st_arc = rctx.handles.prompt_input_state(req_id, def);
+            let (fh, newly_created) = rctx.handles.prompt_focus_handle(req_id, cx);
+            if newly_created {
+                fh.focus(window);
+            }
+            let on_submit_dlg = Arc::clone(&callbacks.on_dialog_respond);
+            let input_el = render_interactive_text_input(
+                ElementId::Name(format!("fyre-dlg-prompt-input-{req_id}").into()),
+                Arc::clone(&st_arc),
+                fh,
+                "Enter response...".to_owned(),
+                false,
+                false,
+                false,
+                false,
+                None,
+                palette,
+                None,
+                None,
+                Arc::new(|_, _, _| {}),
+                Some(Arc::new(move |val: String, w, cx| {
+                    on_submit_dlg(tab_id, req_id, FyreDialogResponse::Accepted(Some(val)), w, cx);
+                })),
+                window,
             );
-        }
+            (st_arc, input_el)
+        });
+
+        let prompt_draft_arc = if let Some((st_arc, input_el)) = prompt_state_opt {
+            card = card.child(input_el);
+            Some(st_arc)
+        } else {
+            None
+        };
 
         let mut actions = div().flex().flex_row().justify_end().gap(px(8.0));
         if show_cancel {
@@ -585,6 +935,8 @@ pub fn render_tab_tree<H: FyreHost>(
                     .px(px(12.0))
                     .py(px(6.0))
                     .bg(palette.surface_alt)
+                    .border_1()
+                    .border_color(palette.border)
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .on_click(move |_, w, cx| {
@@ -593,7 +945,6 @@ pub fn render_tab_tree<H: FyreHost>(
                     .child("Cancel"),
             );
         }
-        let accepted_text = draft.clone();
         actions = actions.child(
             div()
                 .id(ElementId::Name(format!("fyre-dlg-ok-{req_id}").into()))
@@ -604,13 +955,13 @@ pub fn render_tab_tree<H: FyreHost>(
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .on_click(move |_, w, cx| {
-                    on_resp_ok(
-                        tab_id,
-                        req_id,
-                        FyreDialogResponse::Accepted(accepted_text.clone()),
-                        w,
-                        cx,
-                    );
+                    let answer = prompt_draft_arc.as_ref().map(|arc| {
+                        arc.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .text
+                            .clone()
+                    });
+                    on_resp_ok(tab_id, req_id, FyreDialogResponse::Accepted(answer), w, cx);
                 })
                 .child("OK"),
         );
@@ -630,26 +981,21 @@ pub fn render_tab_tree<H: FyreHost>(
     root_container.into_any_element()
 }
 
-/// Pure recursive GPUI `AnyElement` composer covering all 57 built-in PascalCase tags,
+/// Zero-copy recursive GPUI `AnyElement` composer covering all 57 built-in PascalCase tags,
 /// custom fault-isolated views, unknown-tag transparent child fallback, and live
 /// `GeometrySnapshot` prepaint bounds recording.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::only_used_in_recursion)]
-fn render_node_recursive<H: FyreHost>(
-    engine: &mut FyreEngine<H>,
-    tab_id: FyreTabId,
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_node_recursive(
+    rctx: &mut RenderCtx<'_>,
     store: &FyreNodeStore,
     node_id: FyreNodeId,
-    geometry: &Arc<GeometrySnapshot>,
-    handles: &mut GpuiHandleCache,
-    callbacks: &FyreRenderCallbacks,
-    palette: GpuiThemePalette,
     is_frozen: bool,
     in_lifecycle_template: bool,
     z_order: &mut i64,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let Some(node) = store.get(node_id).cloned() else {
+    let Some(node) = store.get(node_id) else {
         return div().into_any_element();
     };
 
@@ -666,17 +1012,19 @@ fn render_node_recursive<H: FyreHost>(
     }
 
     if node.kind == FyreNodeKind::Fragment || node.tag == "body" {
-        let mut container = div().flex().flex_col().gap(px(8.0)).size_full();
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .min_w_0();
         for &cid in &node.child_ids {
             container = container.child(render_node_recursive(
-                engine,
-                tab_id,
+                rctx,
                 store,
                 cid,
-                geometry,
-                handles,
-                callbacks,
-                palette,
                 is_frozen,
                 in_lifecycle_template,
                 z_order,
@@ -688,7 +1036,7 @@ fn render_node_recursive<H: FyreHost>(
     }
 
     // 1. Resolve VSS + inline GPUI modifiers.
-    let style = engine.resolve_node_style(
+    let style = rctx.resolve_style(
         node.id,
         &node.tag,
         &node.resolved_styles,
@@ -698,9 +1046,9 @@ fn render_node_recursive<H: FyreHost>(
 
     // 2. Check named `:slotName` references (`FYRE-TAG-003`).
     for slot_name in style.slot_refs.values() {
-        let found = find_template_slot_child(store, &node, slot_name).is_some();
+        let found = find_template_slot_child(store, node, slot_name).is_some();
         if !found {
-            engine.diagnostics_mut().record(
+            rctx.diagnostics.record(
                 FyreDiagnostic::warning(
                     diag_codes::TAG_CONTEXT,
                     format!("Missing referenced template slot ':{slot_name}' on <{}>.", node.tag),
@@ -712,31 +1060,28 @@ fn render_node_recursive<H: FyreHost>(
 
     // 3. Exact case-sensitive registry lookup (`FYRE-TAG-001` / `FYRE-TAG-002`).
     let (lookup, has_custom) = {
-        let reg = engine.registry();
-        let guard = reg.read().expect("registry lock");
+        let guard = rctx.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         (guard.lookup(&node.tag), guard.has_custom_builder(&node.tag))
     };
 
     match lookup {
         TagLookupResult::Unknown => {
-            engine.diagnostics_mut().record(
+            rctx.diagnostics.record(
                 FyreDiagnostic::warning(
                     diag_codes::TAG_UNKNOWN,
-                    format!("Unregistered VML element <{}>; rendering children transparently.", node.tag),
+                    format!(
+                        "Unregistered VML element <{}>; rendering children transparently.",
+                        node.tag
+                    ),
                 )
                 .with_node(node.id),
             );
             let mut group = div().flex().flex_col();
             for &cid in &node.child_ids {
                 group = group.child(render_node_recursive(
-                    engine,
-                    tab_id,
+                    rctx,
                     store,
                     cid,
-                    geometry,
-                    handles,
-                    callbacks,
-                    palette,
                     is_frozen,
                     in_lifecycle_template,
                     z_order,
@@ -747,7 +1092,7 @@ fn render_node_recursive<H: FyreHost>(
             return group.into_any_element();
         }
         TagLookupResult::CasingMismatch { suggestion } => {
-            engine.diagnostics_mut().record(
+            rctx.diagnostics.record(
                 FyreDiagnostic::warning(
                     diag_codes::TAG_CASING,
                     format!("Unregistered element <{}>. Did you mean <{suggestion}>?", node.tag),
@@ -758,14 +1103,9 @@ fn render_node_recursive<H: FyreHost>(
             let mut group = div().flex().flex_col();
             for &cid in &node.child_ids {
                 group = group.child(render_node_recursive(
-                    engine,
-                    tab_id,
+                    rctx,
                     store,
                     cid,
-                    geometry,
-                    handles,
-                    callbacks,
-                    palette,
                     is_frozen,
                     in_lifecycle_template,
                     z_order,
@@ -783,14 +1123,9 @@ fn render_node_recursive<H: FyreHost>(
         let mut rendered_children = Vec::with_capacity(node.child_ids.len());
         for &cid in &node.child_ids {
             rendered_children.push(render_node_recursive(
-                engine,
-                tab_id,
+                rctx,
                 store,
                 cid,
-                geometry,
-                handles,
-                callbacks,
-                palette,
                 is_frozen,
                 in_lifecycle_template,
                 z_order,
@@ -799,10 +1134,9 @@ fn render_node_recursive<H: FyreHost>(
             ));
         }
         let custom_res = {
-            let reg = engine.registry();
-            let guard = reg.read().expect("registry lock");
+            let guard = rctx.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let ctx = CustomViewContext {
-                node: &node,
+                node,
                 store,
                 style: &style,
                 children: rendered_children,
@@ -813,7 +1147,7 @@ fn render_node_recursive<H: FyreHost>(
             return match res {
                 Ok(el) => el,
                 Err(diag) => {
-                    engine.diagnostics_mut().record(diag);
+                    rctx.diagnostics.record(diag);
                     div().into_any_element()
                 }
             };
@@ -825,62 +1159,113 @@ fn render_node_recursive<H: FyreHost>(
     let my_z = *z_order;
     let node_text = store.text_content(node.id);
     let mut attr_diags = Vec::new();
+    let palette = rctx.palette;
 
-    let rendered: AnyElement = match node.tag.as_str() {
+    let base_rendered: AnyElement = match node.tag.as_str() {
         "TableColumn" | "FontFace" => div().into_any_element(),
-        "UniformList" => render_uniform_list_leaf(&node, store, &style, my_z, geometry, palette),
-        "Tooltip" | "Spacer" | "Divider" | "Text" | "Heading" | "Label" | "Badge" | "Button"
-        | "Link" | "NavigationLink" => {
+        "UniformList" => {
+            render_uniform_list_leaf(node, store, &style, my_z, rctx.geometry, palette)
+        }
+        "Tooltip" => {
+            // Render real child elements with native GPUI hover-triggered tooltip popup!
+            let tip_text = node
+                .attr("content")
+                .or_else(|| node.attr("text"))
+                .unwrap_or(&node_text)
+                .to_owned();
+            let mut children = Vec::with_capacity(node.child_ids.len());
+            for &cid in &node.child_ids {
+                children.push(render_node_recursive(
+                    rctx,
+                    store,
+                    cid,
+                    is_frozen,
+                    in_lifecycle_template,
+                    z_order,
+                    window,
+                    cx,
+                ));
+            }
+            let mut el = div().flex().flex_row().items_center().gap(px(4.0));
+            if children.is_empty() {
+                el = el.text_size(px(12.0)).text_color(palette.text_muted).child(tip_text.clone());
+            } else {
+                for ch in children {
+                    el = el.child(ch);
+                }
+            }
+            el = style.apply_to_div(el);
+            let stateful = el
+                .id(ElementId::Name(format!("fyre-tooltip-{}", node.id.0).into()))
+                .tooltip(move |_w, cx| {
+                    let view: AnyView = cx
+                        .new(|_cx| FyreTooltipView { text: tip_text.clone(), palette })
+                        .into();
+                    view
+                });
+            attach_geometry_probe_to(stateful, node.id, my_z, None, Arc::clone(rctx.geometry))
+                .into_any_element()
+        }
+        "Spacer" | "Divider" | "Text" | "Heading" | "Label" | "Badge" | "Button" | "Link"
+        | "NavigationLink" => {
             let lifecycle_text = if node.tag == "Text"
                 && in_lifecycle_template
                 && let Some(ctx_key) = node.attr("context")
-                && let Some(session) = engine.session(tab_id)
             {
-                Some(session.resolve_lifecycle_context(ctx_key, &node_text))
+                Some(rctx.session_ref.resolve_lifecycle_context(ctx_key, &node_text))
             } else {
                 None
             };
             render_text_and_action_leaf(
-                tab_id,
-                &node,
+                rctx.tab_id,
+                node,
                 &style,
                 &node_text,
                 lifecycle_text,
                 my_z,
-                geometry,
-                handles,
-                callbacks,
+                rctx.geometry,
+                rctx.handles,
+                rctx.callbacks,
                 palette,
                 in_lifecycle_template,
                 &mut attr_diags,
+                window,
                 cx,
             )
         }
         "Checkbox" | "Toggle" | "Switch" | "Radio" | "Slider" | "Stepper" | "Picker"
         | "TextField" | "SecureField" | "TextEditor" => render_form_control_leaf(
-            tab_id,
-            &node,
+            rctx.tab_id,
+            node,
+            store,
             &style,
             &node_text,
-            handles,
-            callbacks,
+            my_z,
+            rctx.geometry,
+            rctx.handles,
+            rctx.callbacks,
             palette,
             &mut attr_diags,
+            window,
             cx,
         ),
         "ProgressView" | "Gauge" | "Spinner" | "Canvas" | "Rectangle" | "RoundedRectangle"
         | "Circle" | "Capsule" | "Image" | "Svg" => render_media_and_shape_leaf(
-            &node,
+            node,
             &style,
             &node_text,
             my_z,
-            geometry,
+            rctx.geometry,
+            rctx.image_loader,
             palette,
+            rctx.reduced_motion,
             &mut attr_diags,
         ),
         "AsyncImage" => {
             let raw_src = node.attr("src").unwrap_or("");
-            let phase = engine.image_loader().resolve_phase(node.id, raw_src, &mut attr_diags);
+            // Non-blocking image phase lookup (remote fetch runs off the UI thread!).
+            let phase =
+                rctx.image_loader.resolve_phase_nonblocking(node.id, raw_src, &mut attr_diags, None);
             let slot_name = match node.attr("phase") {
                 Some("empty") => "phase.empty",
                 Some("success") => "phase.success",
@@ -891,21 +1276,32 @@ fn render_node_recursive<H: FyreHost>(
                     AsyncImagePhase::Failure(_) => "phase.failure",
                 },
             };
-            if let Some(slot_cid) = find_template_slot_child(store, &node, slot_name) {
+            let has_real_pixels =
+                matches!(&phase, AsyncImagePhase::Success(e) if e.gpui_image.is_some());
+            if let Some(slot_cid) = find_template_slot_child(store, node, slot_name) {
                 let ids: Vec<FyreNodeId> = store
                     .get(slot_cid)
                     .filter(|s| s.tag == "template")
                     .map_or_else(|| vec![slot_cid], |s| s.child_ids.clone());
-                let mut children = Vec::with_capacity(ids.len());
+                let mut children = Vec::with_capacity(ids.len() + usize::from(has_real_pixels));
+                if has_real_pixels && slot_name == "phase.success" {
+                    children.push(render_async_image_fallback(node, &style, phase, palette));
+                }
                 for cid in ids {
                     children.push(render_node_recursive(
-                        engine, tab_id, store, cid, geometry, handles, callbacks, palette,
-                        is_frozen, in_lifecycle_template, z_order, window, cx,
+                        rctx,
+                        store,
+                        cid,
+                        is_frozen,
+                        in_lifecycle_template,
+                        z_order,
+                        window,
+                        cx,
                     ));
                 }
                 wrap_plain_children(children)
             } else {
-                render_async_image_fallback(&node, &style, phase, palette)
+                render_async_image_fallback(node, &style, phase, palette)
             }
         }
         "Table" => {
@@ -929,7 +1325,7 @@ fn render_node_recursive<H: FyreHost>(
                 }
             }
             if total_cols > MAX_TABLE_COLUMNS {
-                engine.diagnostics_mut().record(
+                rctx.diagnostics.record(
                     FyreDiagnostic::warning(
                         diag_codes::VIEW_CONSTRAINT,
                         format!(
@@ -942,15 +1338,21 @@ fn render_node_recursive<H: FyreHost>(
             let mut rows = Vec::with_capacity(row_ids.len());
             for rid in row_ids {
                 rows.push(render_node_recursive(
-                    engine, tab_id, store, rid, geometry, handles, callbacks, palette, is_frozen,
-                    in_lifecycle_template, z_order, window, cx,
+                    rctx,
+                    store,
+                    rid,
+                    is_frozen,
+                    in_lifecycle_template,
+                    z_order,
+                    window,
+                    cx,
                 ));
             }
-            wrap_table_element(&node, &style, col_titles, rows, my_z, geometry, palette)
+            wrap_table_element(node, &style, col_titles, rows, my_z, rctx.geometry, palette)
         }
         "TableRow" => {
             if node.child_ids.is_empty() {
-                engine.diagnostics_mut().record(
+                rctx.diagnostics.record(
                     FyreDiagnostic::warning(
                         diag_codes::VIEW_CONSTRAINT,
                         "<TableRow> contains 0 cells; rendering empty row cleanly.",
@@ -961,26 +1363,61 @@ fn render_node_recursive<H: FyreHost>(
             let mut cells = Vec::with_capacity(node.child_ids.len());
             for &cid in &node.child_ids {
                 cells.push(render_node_recursive(
-                    engine, tab_id, store, cid, geometry, handles, callbacks, palette, is_frozen,
-                    in_lifecycle_template, z_order, window, cx,
+                    rctx,
+                    store,
+                    cid,
+                    is_frozen,
+                    in_lifecycle_template,
+                    z_order,
+                    window,
+                    cx,
                 ));
             }
-            wrap_table_row_element(tab_id, &node, &style, cells, callbacks, palette)
+            wrap_table_row_element(
+                rctx.tab_id,
+                node,
+                &style,
+                cells,
+                my_z,
+                rctx.geometry,
+                rctx.callbacks,
+                palette,
+            )
         }
         "DisclosureGroup" => {
-            let expanded = matches!(node.control_state, Some(FyreControlState::Checked(true)))
-                || SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
-                || SafeAttributes::explicit_bool(&node.attributes, "expanded", false);
+            let expanded = match &node.control_state {
+                Some(FyreControlState::Checked(b)) => *b,
+                _ => {
+                    SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
+                        || SafeAttributes::explicit_bool(&node.attributes, "expanded", false)
+                }
+            };
             let mut children = Vec::new();
             if expanded {
                 for &cid in &node.child_ids {
                     children.push(render_node_recursive(
-                        engine, tab_id, store, cid, geometry, handles, callbacks, palette,
-                        is_frozen, in_lifecycle_template, z_order, window, cx,
+                        rctx,
+                        store,
+                        cid,
+                        is_frozen,
+                        in_lifecycle_template,
+                        z_order,
+                        window,
+                        cx,
                     ));
                 }
             }
-            wrap_disclosure_element(tab_id, &node, &style, expanded, children, callbacks, palette)
+            wrap_disclosure_element(
+                rctx.tab_id,
+                node,
+                &style,
+                expanded,
+                children,
+                my_z,
+                rctx.geometry,
+                rctx.callbacks,
+                palette,
+            )
         }
         "TabView" => {
             let selected_key = node
@@ -999,14 +1436,14 @@ fn render_node_recursive<H: FyreHost>(
                 if tab_node.tag != "Tab" {
                     continue;
                 }
+                let idx_str = tab_idx.to_string();
                 let val = tab_node
                     .attr("value")
-                    .or_else(|| tab_node.attr("title"))
-                    .unwrap_or("tab")
-                    .to_owned();
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| idx_str.clone());
                 let title = tab_node.attr("title").unwrap_or(&val).to_owned();
                 let is_sel = (!selected_key.is_empty()
-                    && (selected_key == val || selected_key == tab_idx.to_string()))
+                    && (selected_key == val || selected_key == idx_str || selected_key == title))
                     || (selected_key.is_empty() && tab_idx == 0);
                 if is_sel {
                     active_tab_id = Some(cid);
@@ -1016,17 +1453,25 @@ fn render_node_recursive<H: FyreHost>(
             }
             let active_body = active_tab_id.map(|active_id| {
                 render_node_recursive(
-                    engine, tab_id, store, active_id, geometry, handles, callbacks, palette,
-                    is_frozen, in_lifecycle_template, z_order, window, cx,
+                    rctx,
+                    store,
+                    active_id,
+                    is_frozen,
+                    in_lifecycle_template,
+                    z_order,
+                    window,
+                    cx,
                 )
             });
             wrap_tab_view_element(
-                tab_id,
-                &node,
+                rctx.tab_id,
+                node,
                 &style,
                 tab_headers,
                 active_body,
-                callbacks,
+                my_z,
+                rctx.geometry,
+                rctx.callbacks,
                 palette,
             )
         }
@@ -1038,18 +1483,25 @@ fn render_node_recursive<H: FyreHost>(
             let mut children = Vec::with_capacity(node.child_ids.len());
             for &cid in &node.child_ids {
                 children.push(render_node_recursive(
-                    engine, tab_id, store, cid, geometry, handles, callbacks, palette, is_frozen,
-                    in_lifecycle_template, z_order, window, cx,
+                    rctx,
+                    store,
+                    cid,
+                    is_frozen,
+                    in_lifecycle_template,
+                    z_order,
+                    window,
+                    cx,
                 ));
             }
             wrap_container_element(
-                &node,
+                node,
                 &style,
                 children,
                 my_z,
-                geometry,
-                handles,
+                rctx.geometry,
+                rctx.handles,
                 palette,
+                rctx.reduced_motion,
                 &mut attr_diags,
             )
         }
@@ -1057,63 +1509,287 @@ fn render_node_recursive<H: FyreHost>(
             let mut children = Vec::with_capacity(node.child_ids.len());
             for &cid in &node.child_ids {
                 children.push(render_node_recursive(
-                    engine, tab_id, store, cid, geometry, handles, callbacks, palette, is_frozen,
-                    in_lifecycle_template, z_order, window, cx,
+                    rctx,
+                    store,
+                    cid,
+                    is_frozen,
+                    in_lifecycle_template,
+                    z_order,
+                    window,
+                    cx,
                 ));
             }
             wrap_container_element(
-                &node,
+                node,
                 &style,
                 children,
                 my_z,
-                geometry,
-                handles,
+                rctx.geometry,
+                rctx.handles,
                 palette,
+                rctx.reduced_motion,
                 &mut attr_diags,
             )
         }
     };
 
     for d in attr_diags {
-        engine.diagnostics_mut().record(d);
+        rctx.diagnostics.record(d);
     }
-    rendered
+
+    // 6. Wire declarative modifier overlays (`.searchable`, `.overlay`, `.sheet`, `.fullScreenCover`).
+    apply_declarative_modifier_overlays(
+        rctx,
+        store,
+        node,
+        &style,
+        base_rendered,
+        is_frozen,
+        in_lifecycle_template,
+        z_order,
+        window,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_declarative_modifier_overlays(
+    rctx: &mut RenderCtx<'_>,
+    store: &FyreNodeStore,
+    node: &FyreNode,
+    style: &GpuiResolvedStyle,
+    mut base: AnyElement,
+    is_frozen: bool,
+    in_lifecycle_template: bool,
+    z_order: &mut i64,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let tab_id = rctx.tab_id;
+    let nid = node.id;
+
+    // `.searchable($query)` -> prepends a real interactive search bar wired to `$query`.
+    if let Some(binding_attr) = style
+        .bindings
+        .get("searchable")
+        .or_else(|| style.bindings.iter().find(|(k, _)| k.starts_with("searchable.")).map(|(_, v)| v))
+        .cloned()
+    {
+        let current_q = node.attr(&binding_attr).unwrap_or("");
+        let (st_arc, fh) = rctx.handles.searchable_input(nid, current_q, cx);
+        let on_in = Arc::clone(&rctx.callbacks.on_input);
+        let attr_name = binding_attr;
+        let search_bar = render_interactive_text_input(
+            ElementId::Name(format!("fyre-search-{}", nid.0).into()),
+            st_arc,
+            fh,
+            "Search...".to_owned(),
+            false,
+            false,
+            node.is_disabled(),
+            false,
+            None,
+            palette,
+            None,
+            None,
+            Arc::new(move |val: String, w, cx| {
+                let mut detail = String::from("{\"value\":");
+                fyre_bridge::write_json_string(&mut detail, &val);
+                detail.push('}');
+                on_in(
+                    tab_id,
+                    FyreInputEvent::AttributeMutation {
+                        node_id: nid,
+                        name: attr_name.clone(),
+                        value: Some(val),
+                        event_name: format!("{attr_name}Changed"),
+                        detail_json: Some(detail),
+                    },
+                    w,
+                    cx,
+                );
+            }),
+            None,
+            window,
+        );
+        base = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .child(search_bar)
+            .child(base)
+            .into_any_element();
+    }
+
+    // `.overlay(:slot)` -> layers the referenced `<template name="...">` child over `base`.
+    if let Some(slot_name) = style
+        .slot_refs
+        .get("overlay")
+        .or_else(|| style.slot_refs.iter().find(|(k, _)| k.starts_with("overlay.")).map(|(_, v)| v))
+        .cloned()
+        && let Some(slot_cid) = find_template_slot_child(store, node, &slot_name)
+    {
+        let overlay_el = render_template_slot_children(
+            rctx,
+            store,
+            slot_cid,
+            is_frozen,
+            in_lifecycle_template,
+            z_order,
+            window,
+            cx,
+        );
+        base = div()
+            .relative()
+            .child(base)
+            .child(div().absolute().inset_0().child(overlay_el))
+            .into_any_element();
+    }
+
+    // `.sheet(isPresented: $open, content: :slot)` & `.fullScreenCover(...)`
+    for (mod_name, is_cover) in [("sheet", false), ("fullScreenCover", true)] {
+        let binding_opt = style
+            .bindings
+            .get(mod_name)
+            .or_else(|| {
+                style
+                    .bindings
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&format!("{mod_name}.")))
+                    .map(|(_, v)| v)
+            })
+            .cloned();
+        let slot_opt = style
+            .slot_refs
+            .get(mod_name)
+            .or_else(|| {
+                style
+                    .slot_refs
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&format!("{mod_name}.")))
+                    .map(|(_, v)| v)
+            })
+            .cloned();
+        if let (Some(bind_attr), Some(slot_name)) = (binding_opt, slot_opt)
+            && SafeAttributes::explicit_bool(&node.attributes, &bind_attr, false)
+            && let Some(slot_cid) = find_template_slot_child(store, node, &slot_name)
+        {
+            let content = render_template_slot_children(
+                rctx,
+                store,
+                slot_cid,
+                is_frozen,
+                in_lifecycle_template,
+                z_order,
+                window,
+                cx,
+            );
+            let on_in = Arc::clone(&rctx.callbacks.on_input);
+            let dismiss_attr = bind_attr;
+            let close_btn = div()
+                .id(ElementId::Name(format!("fyre-mod-{mod_name}-close-{}", nid.0).into()))
+                .px(px(10.0))
+                .py(px(4.0))
+                .bg(palette.accent)
+                .text_color(palette.accent_text)
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .on_click(move |_, w, cx| {
+                    on_in(
+                        tab_id,
+                        FyreInputEvent::AttributeMutation {
+                            node_id: nid,
+                            name: dismiss_attr.clone(),
+                            value: Some("false".to_owned()),
+                            event_name: format!("{dismiss_attr}Changed"),
+                            detail_json: Some("{\"value\":false}".to_owned()),
+                        },
+                        w,
+                        cx,
+                    );
+                })
+                .child(if is_cover { "Close" } else { "Done" });
+            let modal_panel = if is_cover {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .p(px(20.0))
+                    .gap(px(12.0))
+                    .bg(palette.canvas_bg)
+                    .child(div().flex().flex_row().justify_end().child(close_btn))
+                    .child(content)
+            } else {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(Hsla::from(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.55 }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .bg(palette.surface_bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .rounded(px(12.0))
+                            .shadow_xl()
+                            .child(div().flex().flex_row().justify_end().child(close_btn))
+                            .child(content),
+                    )
+            };
+            base = div().relative().child(base).child(modal_panel).into_any_element();
+        }
+    }
+
+    base
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_template_slot_children(
+    rctx: &mut RenderCtx<'_>,
+    store: &FyreNodeStore,
+    slot_cid: FyreNodeId,
+    is_frozen: bool,
+    in_lifecycle_template: bool,
+    z_order: &mut i64,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let ids: Vec<FyreNodeId> = store
+        .get(slot_cid)
+        .filter(|s| s.tag == "template")
+        .map_or_else(|| vec![slot_cid], |s| s.child_ids.clone());
+    let mut children = Vec::with_capacity(ids.len());
+    for cid in ids {
+        children.push(render_node_recursive(
+            rctx,
+            store,
+            cid,
+            is_frozen,
+            in_lifecycle_template,
+            z_order,
+            window,
+            cx,
+        ));
+    }
+    wrap_plain_children(children)
 }
 
 #[inline(never)]
 fn wrap_plain_children(children: Vec<AnyElement>) -> AnyElement {
-    let mut wrap = div().flex().flex_col();
+    let mut wrap = div().flex().flex_col().gap(px(6.0));
     for ch in children {
         wrap = wrap.child(ch);
     }
     wrap.into_any_element()
-}
-
-#[inline(never)]
-fn render_async_image_fallback(
-    node: &FyreNode,
-    style: &GpuiResolvedStyle,
-    phase: AsyncImagePhase,
-    palette: GpuiThemePalette,
-) -> AnyElement {
-    let summary = match phase {
-        AsyncImagePhase::Empty => "Loading image...".to_owned(),
-        AsyncImagePhase::Success(info) => {
-            format!("{} ({}×{})", node.attr("alt").unwrap_or("Loaded"), info.width, info.height)
-        }
-        AsyncImagePhase::Failure(_) => node.attr("alt").unwrap_or("Image unavailable").to_owned(),
-    };
-    let mut el = div()
-        .p(px(10.0))
-        .bg(palette.surface_alt)
-        .border_1()
-        .border_color(palette.border)
-        .rounded(px(8.0))
-        .text_size(px(12.0))
-        .text_color(palette.text_muted)
-        .child(summary);
-    el = style.apply_to_div(el);
-    el.into_any_element()
 }
 
 #[inline(never)]
@@ -1137,6 +1813,7 @@ fn render_uniform_list_leaf(
     let row_bg = palette.surface_alt;
     let border = palette.border;
     let text_col = palette.text_primary;
+    let height_px = style.h.map_or(220.0, |l| l.to_px_f32()).max(80.0);
     let list_el = uniform_list(
         ElementId::Name(format!("fyre-ulist-{}", node.id.0).into()),
         count,
@@ -1158,11 +1835,11 @@ fn render_uniform_list_leaf(
                 .collect()
         },
     )
-    .h(px(180.0))
+    .h(px(height_px))
     .w_full();
-    let mut wrap = div().flex().flex_col().w_full();
+    let mut wrap = div().flex().flex_col().w_full().min_w_0();
     wrap = style.apply_to_div(wrap).child(list_el);
-    attach_geometry_probe(wrap, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+    attach_geometry_probe_to(wrap, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
 }
 
 #[inline(never)]
@@ -1209,26 +1886,31 @@ fn wrap_table_element(
     for row in rows {
         el = el.child(row);
     }
-    attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+    attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn wrap_table_row_element(
     tab_id: FyreTabId,
     node: &FyreNode,
     style: &GpuiResolvedStyle,
     cells: Vec<AnyElement>,
+    my_z: i64,
+    geometry: &Arc<GeometrySnapshot>,
     callbacks: &FyreRenderCallbacks,
     palette: GpuiThemePalette,
 ) -> AnyElement {
     let selected = node.attr("selected").is_some_and(|v| v == "true");
+    let hover_bg = palette.surface_alt;
     let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .p(px(8.0))
         .border_b_1()
-        .border_color(palette.border);
+        .border_color(palette.border)
+        .hover(move |s| s.bg(hover_bg));
     if selected {
         row = row.bg(palette.surface_alt);
     }
@@ -1238,21 +1920,25 @@ fn wrap_table_row_element(
     }
     let on_in = Arc::clone(&callbacks.on_input);
     let nid = node.id;
-    row.id(ElementId::Name(format!("fyre-row-{}", nid.0).into()))
+    let stateful = row
+        .id(ElementId::Name(format!("fyre-row-{}", nid.0).into()))
         .cursor_pointer()
         .on_click(move |_, w, cx| {
             on_in(tab_id, FyreInputEvent::Activate { node_id: nid }, w, cx);
-        })
-        .into_any_element()
+        });
+    attach_geometry_probe_to(stateful, nid, my_z, None, Arc::clone(geometry)).into_any_element()
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn wrap_disclosure_element(
     tab_id: FyreTabId,
     node: &FyreNode,
     style: &GpuiResolvedStyle,
     expanded: bool,
     children: Vec<AnyElement>,
+    my_z: i64,
+    geometry: &Arc<GeometrySnapshot>,
     callbacks: &FyreRenderCallbacks,
     palette: GpuiThemePalette,
 ) -> AnyElement {
@@ -1297,16 +1983,20 @@ fn wrap_disclosure_element(
     for ch in children {
         container = container.child(ch);
     }
-    container.into_any_element()
+    attach_geometry_probe_to(container, nid, my_z, Some(label), Arc::clone(geometry))
+        .into_any_element()
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn wrap_tab_view_element(
     tab_id: FyreTabId,
     node: &FyreNode,
     style: &GpuiResolvedStyle,
     headers: Vec<(FyreNodeId, String, String, bool)>,
     active_body: Option<AnyElement>,
+    my_z: i64,
+    geometry: &Arc<GeometrySnapshot>,
     callbacks: &FyreRenderCallbacks,
     palette: GpuiThemePalette,
 ) -> AnyElement {
@@ -1317,6 +2007,7 @@ fn wrap_tab_view_element(
         .border_b_1()
         .border_color(palette.border)
         .pb(px(6.0));
+    let hover_border = palette.accent;
     for (cid, val, title, is_sel) in headers {
         let nid = node.id;
         let on_in = Arc::clone(&callbacks.on_input);
@@ -1325,9 +2016,12 @@ fn wrap_tab_view_element(
             .px(px(12.0))
             .py(px(6.0))
             .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_sel { palette.accent } else { palette.border })
             .cursor_pointer()
             .bg(if is_sel { palette.accent } else { palette.surface_alt })
             .text_color(if is_sel { palette.accent_text } else { palette.text_primary })
+            .hover(move |s| s.border_color(hover_border))
             .on_click(move |_, w, cx| {
                 on_in(
                     tab_id,
@@ -1339,7 +2033,8 @@ fn wrap_tab_view_element(
                     cx,
                 );
             })
-            .child(title);
+            .child(title.clone());
+        let btn = attach_geometry_probe_to(btn, cid, my_z + 1, Some(title), Arc::clone(geometry));
         tab_bar = tab_bar.child(btn);
     }
     let mut el = div().flex().flex_col().gap(px(10.0)).w_full();
@@ -1347,7 +2042,7 @@ fn wrap_tab_view_element(
     if let Some(body) = active_body {
         el = el.child(body);
     }
-    el.into_any_element()
+    attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
 }
 
 #[inline(never)]
@@ -1360,6 +2055,7 @@ fn wrap_container_element(
     geometry: &Arc<GeometrySnapshot>,
     handles: &mut GpuiHandleCache,
     palette: GpuiThemePalette,
+    reduced_motion: bool,
     attr_diags: &mut Vec<FyreDiagnostic>,
 ) -> AnyElement {
     match node.tag.as_str() {
@@ -1369,17 +2065,130 @@ fn wrap_container_element(
                 el = el.flex_row();
             }
             if let Some(gap) = node.attr("gap") {
-                let g = SafeAttributes::non_negative_f64(node.id, "gap", Some(gap), 0.0, attr_diags);
+                let g =
+                    SafeAttributes::non_negative_f64(node.id, "gap", Some(gap), 0.0, attr_diags);
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     el = el.gap(px(g as f32));
+                }
+            }
+            if let Some(w_attr) = node.attr("width") {
+                let w =
+                    SafeAttributes::non_negative_f64(node.id, "width", Some(w_attr), 0.0, attr_diags);
+                if w > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        el = el.w(px(w as f32));
+                    }
+                }
+            }
+            if let Some(h_attr) = node.attr("height") {
+                let h = SafeAttributes::non_negative_f64(
+                    node.id,
+                    "height",
+                    Some(h_attr),
+                    0.0,
+                    attr_diags,
+                );
+                if h > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        el = el.h(px(h as f32));
+                    }
+                }
+            }
+            if let Some(op_attr) = node.attr("opacity") {
+                let op =
+                    SafeAttributes::finite_f64(node.id, "opacity", Some(op_attr), 1.0, attr_diags);
+                if !(0.0..=1.0).contains(&op) {
+                    attr_diags.push(
+                        FyreDiagnostic::warning(
+                            diag_codes::ATTR_SANITIZED,
+                            format!("Clamped out-of-range opacity='{op_attr}' to 0.0..=1.0."),
+                        )
+                        .with_node(node.id),
+                    );
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    el = el.opacity(op.clamp(0.0, 1.0) as f32);
                 }
             }
             el = style.apply_to_div(el);
             for ch in children {
                 el = el.child(ch);
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            let probed = attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry));
+
+            // Smooth GPUI `with_animation` transition for animated elements (collapses cleanly when
+            // `reduced_motion == true`!).
+            let is_animated = node.attr("id") == Some("anim-target")
+                || SafeAttributes::presence_bool(&node.attributes, "data-animate")
+                || node.attr("transition").is_some();
+            if is_animated {
+                let key = node
+                    .attr("id")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("node-{}", node.id.0));
+                let target_snap = AnimVisualSnapshot::from_style(style);
+                let transition = handles
+                    .anim_transitions
+                    .entry(key.clone())
+                    .and_modify(|tr| {
+                        if tr.to.differs_from(&target_snap) {
+                            tr.from = tr.to;
+                            tr.to = target_snap;
+                            tr.generation = tr.generation.saturating_add(1);
+                        }
+                    })
+                    .or_insert_with(|| AnimTransitionState {
+                        from: target_snap,
+                        to: target_snap,
+                        generation: 0,
+                    })
+                    .clone();
+
+                if !reduced_motion
+                    && transition.generation > 0
+                    && transition.from.differs_from(&transition.to)
+                {
+                    let from = transition.from;
+                    let to = transition.to;
+                    return probed
+                        .with_animation(
+                            ElementId::Name(
+                                format!("fyre-anim-{}-{}", key, transition.generation).into(),
+                            ),
+                            Animation::new(Duration::from_millis(320))
+                                .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                            move |mut d, t| {
+                                if let (Some(w0), Some(w1)) = (from.width, to.width) {
+                                    d = d.w(px(w0 + (w1 - w0) * t));
+                                }
+                                if let (Some(h0), Some(h1)) = (from.height, to.height) {
+                                    d = d.h(px(h0 + (h1 - h0) * t));
+                                }
+                                if let (Some(r0), Some(r1)) = (from.rounded, to.rounded) {
+                                    d = d.rounded(px(r0 + (r1 - r0) * t));
+                                }
+                                if let (Some(c0), Some(c1)) = (from.bg, to.bg) {
+                                    let a = c0.to_rgb();
+                                    let b = c1.to_rgb();
+                                    d = d.bg(Hsla::from(Rgba {
+                                        r: a.r + (b.r - a.r) * t,
+                                        g: a.g + (b.g - a.g) * t,
+                                        b: a.b + (b.b - a.b) * t,
+                                        a: a.a + (b.a - a.a) * t,
+                                    }));
+                                }
+                                d
+                            },
+                        )
+                        .into_any_element();
+                }
+            }
+
+            probed.into_any_element()
         }
         "VStack" => {
             let spacing = SafeAttributes::non_negative_f64(
@@ -1395,7 +2204,8 @@ fn wrap_container_element(
             for ch in children {
                 el = el.child(ch);
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "HStack" => {
             let spacing = SafeAttributes::non_negative_f64(
@@ -1406,12 +2216,13 @@ fn wrap_container_element(
                 attr_diags,
             );
             #[allow(clippy::cast_possible_truncation)]
-            let mut el = div().flex().flex_row().items_center().gap(px(spacing as f32));
+            let mut el = div().flex().flex_row().items_center().flex_wrap().gap(px(spacing as f32));
             el = style.apply_to_div(el);
             for ch in children {
                 el = el.child(ch);
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "ZStack" => {
             let mut el = div().relative().flex().items_center().justify_center();
@@ -1420,6 +2231,7 @@ fn wrap_container_element(
                 if idx == 0 {
                     el = el.child(child_el);
                 } else {
+                    // Preserve child's own positioning if styled; otherwise anchor overlay cleanly.
                     el = el.child(
                         div()
                             .absolute()
@@ -1431,7 +2243,8 @@ fn wrap_container_element(
                     );
                 }
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "Grid" => {
             let cols = SafeAttributes::non_negative_f64(
@@ -1450,7 +2263,8 @@ fn wrap_container_element(
             for ch in children {
                 el = el.child(ch);
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "Card" | "GroupBox" | "Section" => {
             let mut el = div()
@@ -1495,28 +2309,136 @@ fn wrap_container_element(
                         .child(footer.to_owned()),
                 );
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "NavigationSplitView" => {
-            let mut el = div().flex().flex_row().gap(px(12.0)).size_full();
+            let mut el = div().flex().flex_row().gap(px(12.0)).flex_1().size_full().min_h_0().min_w_0();
             el = style.apply_to_div(el);
             for ch in children {
                 el = el.child(ch);
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "ScrollView" => {
             let scroll_handle = handles.scroll_handle(node.id);
-            let mut el = div().flex().flex_col().gap(px(8.0));
-            el = style.apply_to_div(el);
-            let mut stateful = el
-                .id(ElementId::Name(format!("fyre-scroll-{}", node.id.0).into()))
-                .overflow_y_scroll()
-                .track_scroll(&scroll_handle);
+            let axis = node.attr("axis").unwrap_or("vertical").to_ascii_lowercase();
+            let shows_indicators =
+                SafeAttributes::explicit_bool(&node.attributes, "showsIndicators", true);
+
+            // Inner non-shrinking content container holds the user's padding/gap/flex style so
+            // Taffy computes true overflowing content height/width inside the constrained viewport!
+            let mut content = if axis == "horizontal" || axis == "x" {
+                div().flex().flex_row().gap(px(8.0)).flex_shrink_0()
+            } else {
+                div().flex().flex_col().gap(px(8.0)).w_full().flex_shrink_0()
+            };
+            content = style.apply_to_div(content);
             for ch in children {
-                stateful = stateful.child(ch);
+                content = content.child(ch);
             }
-            stateful.into_any_element()
+
+            let base_viewport = div()
+                .id(ElementId::Name(format!("fyre-scroll-{}", node.id.0).into()))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .w_full()
+                .h_full()
+                .min_h_0()
+                .min_w_0();
+
+            let stateful = match axis.as_str() {
+                "horizontal" | "x" => base_viewport.overflow_x_scroll(),
+                "both" => base_viewport.overflow_scroll(),
+                _ => base_viewport.overflow_y_scroll(),
+            }
+            .track_scroll(&scroll_handle)
+            .child(content);
+
+            let nid = node.id;
+            let geo_arc = Arc::clone(geometry);
+            let sh_paint = scroll_handle;
+            let thumb_col = Hsla::from(Rgba {
+                r: palette.text_muted.to_rgb().r,
+                g: palette.text_muted.to_rgb().g,
+                b: palette.text_muted.to_rgb().b,
+                a: 0.48,
+            });
+            let is_horizontal = axis == "horizontal" || axis == "x";
+
+            let scrollbar_overlay = canvas(
+                move |bounds: Bounds<Pixels>, _w, _cx| {
+                    let off = sh_paint.offset();
+                    let max_off = sh_paint.max_offset();
+                    geo_arc.update_node(nid, bounds_to_rect(bounds), true, my_z, None, None);
+                    geo_arc.update_scroll(
+                        nid,
+                        FyreScrollMetrics {
+                            offset_x: f64::from(-f32::from(off.x)),
+                            offset_y: f64::from(-f32::from(off.y)),
+                            content_width: f64::from(f32::from(bounds.size.width + max_off.width)),
+                            content_height: f64::from(f32::from(
+                                bounds.size.height + max_off.height,
+                            )),
+                            viewport_width: f64::from(f32::from(bounds.size.width)),
+                            viewport_height: f64::from(f32::from(bounds.size.height)),
+                        },
+                    );
+                    (off, max_off)
+                },
+                move |bounds: Bounds<Pixels>, (off, max_off), window, _cx| {
+                    if !shows_indicators {
+                        return;
+                    }
+                    let vw = f32::from(bounds.size.width);
+                    let vh = f32::from(bounds.size.height);
+                    if is_horizontal {
+                        let max_x = f32::from(max_off.width);
+                        if max_x > 1.0 && vw > 16.0 {
+                            let content_w = vw + max_x;
+                            let thumb_w = ((vw / content_w) * vw).clamp(24.0, vw - 8.0);
+                            let ratio = (-f32::from(off.x) / max_x).clamp(0.0, 1.0);
+                            let tx = f32::from(bounds.origin.x) + 4.0 + ratio * (vw - thumb_w - 8.0);
+                            let ty = f32::from(bounds.origin.y) + vh - 7.0;
+                            window.paint_quad(fill(
+                                Bounds::new(Point::new(px(tx), px(ty)), gpui::size(px(thumb_w), px(4.0))),
+                                thumb_col,
+                            ));
+                        }
+                    } else {
+                        let max_y = f32::from(max_off.height);
+                        if max_y > 1.0 && vh > 16.0 {
+                            let content_h = vh + max_y;
+                            let thumb_h = ((vh / content_h) * vh).clamp(24.0, vh - 8.0);
+                            let ratio = (-f32::from(off.y) / max_y).clamp(0.0, 1.0);
+                            let tx = f32::from(bounds.origin.x) + vw - 7.0;
+                            let ty = f32::from(bounds.origin.y) + 4.0 + ratio * (vh - thumb_h - 8.0);
+                            window.paint_quad(fill(
+                                Bounds::new(Point::new(px(tx), px(ty)), gpui::size(px(4.0), px(thumb_h))),
+                                thumb_col,
+                            ));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0();
+
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .w_full()
+                .h_full()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(stateful)
+                .child(scrollbar_overlay)
+                .into_any_element()
         }
         "List" => {
             let mut el = div().flex().flex_col().gap(px(4.0)).w_full();
@@ -1524,10 +2446,11 @@ fn wrap_container_element(
             for ch in children {
                 el = el.child(ch);
             }
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+            attach_geometry_probe_to(el, node.id, my_z, None, Arc::clone(geometry))
+                .into_any_element()
         }
         "Tab" => {
-            let mut el = div().flex().flex_col().gap(px(8.0));
+            let mut el = div().flex().flex_col().gap(px(8.0)).w_full();
             el = style.apply_to_div(el);
             for ch in children {
                 el = el.child(ch);
@@ -1606,24 +2529,10 @@ fn render_text_and_action_leaf(
     palette: GpuiThemePalette,
     in_lifecycle_template: bool,
     attr_diags: &mut Vec<FyreDiagnostic>,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     match node.tag.as_str() {
-        "Tooltip" => {
-            let tip = node.attr("text").unwrap_or(node_text).to_owned();
-            let mut el = div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .bg(palette.surface_alt)
-                .border_1()
-                .border_color(palette.border)
-                .rounded(px(6.0))
-                .text_size(px(12.0))
-                .text_color(palette.text_muted)
-                .child(tip);
-            el = style.apply_to_div(el);
-            el.into_any_element()
-        }
         "Spacer" => {
             let min_len = SafeAttributes::non_negative_f64(
                 node.id,
@@ -1652,7 +2561,7 @@ fn render_text_and_action_leaf(
             let mut el =
                 div().text_size(px(14.0)).text_color(palette.text_primary).child(display.clone());
             el = style.apply_to_div(el);
-            attach_geometry_probe(el, node.id, my_z, Some(display), Arc::clone(geometry))
+            attach_geometry_probe_to(el, node.id, my_z, Some(display), Arc::clone(geometry))
                 .into_any_element()
         }
         "Heading" => {
@@ -1662,20 +2571,20 @@ fn render_text_and_action_leaf(
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(1)
                 .clamp(1, 6);
-            let font_px = match level {
-                1 => 26.0,
-                2 => 20.0,
-                3 => 17.0,
-                4 => 15.0,
-                _ => 14.0,
+            let (font_px, weight) = match level {
+                1 => (28.0, FontWeight::BOLD),
+                2 => (22.0, FontWeight::SEMIBOLD),
+                3 => (18.0, FontWeight::SEMIBOLD),
+                4 => (15.0, FontWeight::MEDIUM),
+                _ => (14.0, FontWeight::MEDIUM),
             };
             let mut el = div()
                 .text_size(px(font_px))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(weight)
                 .text_color(palette.text_primary)
                 .child(node_text.to_owned());
             el = style.apply_to_div(el);
-            attach_geometry_probe(
+            attach_geometry_probe_to(
                 el,
                 node.id,
                 my_z,
@@ -1697,7 +2606,7 @@ fn render_text_and_action_leaf(
                 .text_color(palette.text_primary)
                 .child(text.clone());
             el = style.apply_to_div(el);
-            attach_geometry_probe(el, node.id, my_z, Some(text), Arc::clone(geometry))
+            attach_geometry_probe_to(el, node.id, my_z, Some(text), Arc::clone(geometry))
                 .into_any_element()
         }
         "Badge" => {
@@ -1726,7 +2635,7 @@ fn render_text_and_action_leaf(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(node_text.to_owned());
             el = style.apply_to_div(el);
-            attach_geometry_probe(
+            attach_geometry_probe_to(
                 el,
                 node.id,
                 my_z,
@@ -1744,6 +2653,11 @@ fn render_text_and_action_leaf(
                 "plain" | "ghost" => (gpui::transparent_black(), palette.text_primary),
                 _ => (palette.surface_alt, palette.text_primary),
             };
+            let label =
+                if node_text.is_empty() { "Button".to_owned() } else { node_text.to_owned() };
+            let fh = handles.focus_handle(node.id, cx);
+            let is_focused = !disabled && fh.is_focused(window);
+
             let mut el = div()
                 .flex()
                 .flex_row()
@@ -1754,79 +2668,101 @@ fn render_text_and_action_leaf(
                 .py(px(7.0))
                 .bg(bg)
                 .text_color(fg)
-                .border_1()
-                .border_color(palette.border)
+                .border(px(if is_focused { 2.0 } else { 1.0 }))
+                .border_color(if is_focused { palette.accent } else { palette.border })
                 .rounded(px(7.0))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
-                .child(if node_text.is_empty() { "Button".to_owned() } else { node_text.to_owned() });
+                .child(label.clone());
+
             if disabled {
                 el = el.opacity(0.45);
             } else {
-                el = el.cursor_pointer();
+                // Native GPUI `.hover(...)` + `.active(...)` styling — ZERO `on_hover` notify storms!
+                let hover_border = palette.accent;
+                el = el
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(0.92).border_color(hover_border));
             }
             el = style.apply_to_div(el);
 
-            let fh = handles.focus_handle(node.id, cx);
             let nid = node.id;
-            let on_in = Arc::clone(&callbacks.on_input);
-            let on_in_hover = Arc::clone(&callbacks.on_input);
-            let on_in_key = Arc::clone(&callbacks.on_input);
-            let on_nav = Arc::clone(&callbacks.on_navigate);
-            let on_life = Arc::clone(&callbacks.on_lifecycle_action);
+            let mut stateful = el.id(ElementId::Name(format!("fyre-btn-{}", nid.0).into()));
+            if !disabled {
+                stateful = stateful.track_focus(&fh).active(|s| s.opacity(0.8));
+            }
+            stateful = attach_geometry_probe_to(
+                stateful,
+                nid,
+                my_z,
+                Some(label),
+                Arc::clone(geometry),
+            );
+
+            // Strict `disabled` enforcement: never fire click, href, lifecycle, or key activation!
+            if disabled {
+                return stateful.into_any_element();
+            }
+
             let lifecycle_action =
                 in_lifecycle_template.then(|| node.attr("action").map(str::to_owned)).flatten();
             let safe_href =
                 SafeAttributes::safe_url(node.id, "href", node.attr("href"), false, attr_diags);
             let custom_click = style.on_click_event.clone();
 
-            el.id(ElementId::Name(format!("fyre-btn-{}", nid.0).into()))
-                .track_focus(&fh)
-                .on_hover(move |hovered: &bool, w, cx| {
-                    on_in_hover(
+            let on_in_click = Arc::clone(&callbacks.on_input);
+            let on_nav_click = Arc::clone(&callbacks.on_navigate);
+            let on_life_click = Arc::clone(&callbacks.on_lifecycle_action);
+            let fire_activate = Arc::new(move |w: &mut Window, cx: &mut App| {
+                if let Some(ref act) = lifecycle_action {
+                    on_life_click(tab_id, act.clone(), w, cx);
+                } else if let Some(ref dest) = safe_href {
+                    on_nav_click(tab_id, dest.clone(), w, cx);
+                } else if let Some(ref ev_name) = custom_click {
+                    on_in_click(
                         tab_id,
-                        FyreInputEvent::Hover { node_id: nid, is_hovering: *hovered },
-                        w,
-                        cx,
-                    );
-                })
-                .on_key_down(move |ev: &KeyDownEvent, w, cx| {
-                    on_in_key(
-                        tab_id,
-                        FyreInputEvent::Key {
-                            node_id: Some(nid),
-                            key: ev.keystroke.key.clone(),
-                            code: ev.keystroke.key.clone(),
-                            is_down: true,
-                            modifiers: 0,
+                        FyreInputEvent::CustomEvent {
+                            node_id: nid,
+                            name: ev_name.clone(),
+                            detail_json: Some("{\"source\":\"click\"}".to_owned()),
                         },
                         w,
                         cx,
                     );
-                })
-                .on_click(move |_ev: &ClickEvent, w, cx| {
-                    if let Some(ref act) = lifecycle_action {
-                        on_life(tab_id, act.clone(), w, cx);
-                    } else if let Some(ref dest) = safe_href {
-                        on_nav(tab_id, dest.clone(), w, cx);
-                    } else if let Some(ref ev_name) = custom_click {
-                        on_in(
+                } else {
+                    on_in_click(tab_id, FyreInputEvent::Activate { node_id: nid }, w, cx);
+                }
+            });
+
+            let fire_key = Arc::clone(&fire_activate);
+            let on_in_key = Arc::clone(&callbacks.on_input);
+            stateful
+                .on_key_down(move |ev: &KeyDownEvent, w, cx| {
+                    if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                        fire_key(w, cx);
+                        cx.stop_propagation();
+                    } else {
+                        on_in_key(
                             tab_id,
-                            FyreInputEvent::CustomEvent {
-                                node_id: nid,
-                                name: ev_name.clone(),
-                                detail_json: Some("{\"source\":\"click\"}".to_owned()),
+                            FyreInputEvent::Key {
+                                node_id: Some(nid),
+                                key: ev.keystroke.key.clone(),
+                                code: ev.keystroke.key.clone(),
+                                is_down: true,
+                                modifiers: 0,
                             },
                             w,
                             cx,
                         );
-                    } else {
-                        on_in(tab_id, FyreInputEvent::Activate { node_id: nid }, w, cx);
                     }
+                })
+                .on_click(move |_ev: &ClickEvent, w, cx| {
+                    fire_activate(w, cx);
                 })
                 .into_any_element()
         }
         "Link" | "NavigationLink" => {
+            let disabled = node.is_disabled();
             let dest = SafeAttributes::safe_url(
                 node.id,
                 "href",
@@ -1839,681 +2775,54 @@ fn render_text_and_action_leaf(
             } else {
                 node_text.to_owned()
             };
-            let mut el =
-                div().text_color(palette.accent).underline().cursor_pointer().child(label);
+            let mut el = div().text_color(palette.accent).underline().child(label.clone());
+            if disabled {
+                el = el.opacity(0.45);
+            } else {
+                el = el.cursor_pointer().hover(|s| s.opacity(0.82));
+            }
             el = style.apply_to_div(el);
             let nid = node.id;
             let on_in = Arc::clone(&callbacks.on_input);
             let on_nav = Arc::clone(&callbacks.on_navigate);
-            el.id(ElementId::Name(format!("fyre-link-{}", nid.0).into()))
-                .on_click(move |_, w, cx| {
+            let mut stateful = el.id(ElementId::Name(format!("fyre-link-{}", nid.0).into()));
+            stateful = attach_geometry_probe_to(
+                stateful,
+                nid,
+                my_z,
+                Some(label),
+                Arc::clone(geometry),
+            );
+            if !disabled {
+                stateful = stateful.on_click(move |_, w, cx| {
+                    // Navigate cleanly without firing a stale-node `Activate` on an unmounted node
+                    // (which would trigger spurious `FYRE-EVT-002`)!
                     if let Some(ref url) = dest {
                         on_nav(tab_id, url.clone(), w, cx);
-                    }
-                    on_in(tab_id, FyreInputEvent::Activate { node_id: nid }, w, cx);
-                })
-                .into_any_element()
-        }
-        _ => div().into_any_element(),
-    }
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn render_form_control_leaf(
-    tab_id: FyreTabId,
-    node: &FyreNode,
-    style: &GpuiResolvedStyle,
-    node_text: &str,
-    handles: &mut GpuiHandleCache,
-    callbacks: &FyreRenderCallbacks,
-    palette: GpuiThemePalette,
-    attr_diags: &mut Vec<FyreDiagnostic>,
-    cx: &mut App,
-) -> AnyElement {
-    match node.tag.as_str() {
-        "Checkbox" | "Toggle" | "Switch" | "Radio" => {
-            let checked = matches!(node.control_state, Some(FyreControlState::Checked(true)))
-                || node.interaction_states.contains(FyreInteractionStates::CHECKED);
-            let label =
-                node.attr("label").map(str::to_owned).unwrap_or_else(|| node_text.to_owned());
-            let indicator = match node.tag.as_str() {
-                "Radio" => {
-                    if checked { "◉" } else { "○" }
-                }
-                "Toggle" | "Switch" => {
-                    if checked { "●━" } else { "━○" }
-                }
-                _ => {
-                    if checked { "☑" } else { "☐" }
-                }
-            };
-            let mut el = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .bg(palette.surface_alt)
-                .border_1()
-                .border_color(if checked { palette.accent } else { palette.border })
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .text_color(if checked { palette.accent } else { palette.text_muted })
-                        .child(indicator),
-                )
-                .child(label);
-            el = style.apply_to_div(el);
-            let nid = node.id;
-            let on_in = Arc::clone(&callbacks.on_input);
-            el.id(ElementId::Name(format!("fyre-chk-{}", nid.0).into()))
-                .on_click(move |_, w, cx| {
-                    on_in(
-                        tab_id,
-                        FyreInputEvent::EditControl {
-                            node_id: nid,
-                            state: FyreControlState::Checked(!checked),
-                        },
-                        w,
-                        cx,
-                    );
-                })
-                .into_any_element()
-        }
-        "Slider" => {
-            let (min_v, max_v) =
-                SafeAttributes::closed_range(node.id, &node.attributes, 0.0, 100.0, attr_diags);
-            let raw_val =
-                node.control_state.as_ref().and_then(FyreControlState::as_number).unwrap_or_else(
-                    || {
-                        SafeAttributes::finite_f64(
-                            node.id,
-                            "value",
-                            node.attr("value"),
-                            min_v,
-                            attr_diags,
-                        )
-                    },
-                );
-            let clamped = raw_val.clamp(min_v, max_v);
-            let ratio = if (max_v - min_v).abs() > f64::EPSILON {
-                ((clamped - min_v) / (max_v - min_v)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let step =
-                SafeAttributes::non_negative_f64(node.id, "step", node.attr("step"), 5.0, attr_diags)
-                    .max(0.1);
-            let next_val = if clamped + step <= max_v { clamped + step } else { min_v };
-            let nid = node.id;
-            let on_in = Arc::clone(&callbacks.on_input);
-            #[allow(clippy::cast_possible_truncation)]
-            let fill_pct = (ratio * 100.0) as f32;
-
-            let mut el = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .text_size(px(12.0))
-                        .text_color(palette.text_muted)
-                        .child(if node_text.is_empty() {
-                            "Slider".to_owned()
-                        } else {
-                            node_text.to_owned()
-                        })
-                        .child(format!("{clamped:.1} / {max_v:.0}")),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(8.0))
-                        .bg(palette.surface_alt)
-                        .rounded_full()
-                        .overflow_hidden()
-                        .child(
-                            div().h_full().w(gpui::relative(fill_pct / 100.0)).bg(palette.accent),
-                        ),
-                );
-            el = style.apply_to_div(el);
-            el.id(ElementId::Name(format!("fyre-slider-{}", nid.0).into()))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_ev: &MouseDownEvent, w, cx| {
-                    on_in(
-                        tab_id,
-                        FyreInputEvent::EditControl {
-                            node_id: nid,
-                            state: FyreControlState::number_with_bounds(
-                                next_val,
-                                Some(min_v),
-                                Some(max_v),
-                                Some(step),
-                            ),
-                        },
-                        w,
-                        cx,
-                    );
-                })
-                .into_any_element()
-        }
-        "Stepper" => {
-            let (min_v, max_v) =
-                SafeAttributes::closed_range(node.id, &node.attributes, 0.0, 100.0, attr_diags);
-            let step =
-                SafeAttributes::non_negative_f64(node.id, "step", node.attr("step"), 1.0, attr_diags)
-                    .max(0.1);
-            let cur =
-                node.control_state.as_ref().and_then(FyreControlState::as_number).unwrap_or_else(
-                    || {
-                        SafeAttributes::finite_f64(
-                            node.id,
-                            "value",
-                            node.attr("value"),
-                            min_v,
-                            attr_diags,
-                        )
-                    },
-                );
-            let nid = node.id;
-            let on_dec = Arc::clone(&callbacks.on_input);
-            let on_inc = Arc::clone(&callbacks.on_input);
-            let dec_val = (cur - step).clamp(min_v, max_v);
-            let inc_val = (cur + step).clamp(min_v, max_v);
-
-            let mut el = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("fyre-step-dec-{}", nid.0).into()))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .bg(palette.surface_alt)
-                        .border_1()
-                        .border_color(palette.border)
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .on_click(move |_, w, cx| {
-                            on_dec(
-                                tab_id,
-                                FyreInputEvent::EditControl {
-                                    node_id: nid,
-                                    state: FyreControlState::number_with_bounds(
-                                        dec_val,
-                                        Some(min_v),
-                                        Some(max_v),
-                                        Some(step),
-                                    ),
-                                },
-                                w,
-                                cx,
-                            );
-                        })
-                        .child("−"),
-                )
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{cur:.0}")))
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("fyre-step-inc-{}", nid.0).into()))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .bg(palette.surface_alt)
-                        .border_1()
-                        .border_color(palette.border)
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .on_click(move |_, w, cx| {
-                            on_inc(
-                                tab_id,
-                                FyreInputEvent::EditControl {
-                                    node_id: nid,
-                                    state: FyreControlState::number_with_bounds(
-                                        inc_val,
-                                        Some(min_v),
-                                        Some(max_v),
-                                        Some(step),
-                                    ),
-                                },
-                                w,
-                                cx,
-                            );
-                        })
-                        .child("+"),
-                );
-            el = style.apply_to_div(el);
-            el.into_any_element()
-        }
-        "Picker" => {
-            let options: Vec<String> = node
-                .attr("options")
-                .map(|s| {
-                    s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
-                })
-                .unwrap_or_default();
-            let selected = node
-                .control_state
-                .as_ref()
-                .and_then(FyreControlState::as_selection)
-                .or_else(|| node.attr("selection"))
-                .or_else(|| node.attr("value"))
-                .unwrap_or("")
-                .to_owned();
-            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
-            row = style.apply_to_div(row);
-            for opt in options {
-                let is_sel = opt == selected;
-                let nid = node.id;
-                let on_in = Arc::clone(&callbacks.on_input);
-                let opt_val = opt.clone();
-                row = row.child(
-                    div()
-                        .id(ElementId::Name(format!("fyre-pick-{}-{}", nid.0, opt).into()))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(if is_sel { palette.accent } else { palette.border })
-                        .bg(if is_sel { palette.accent } else { palette.surface_alt })
-                        .text_color(if is_sel { palette.accent_text } else { palette.text_primary })
-                        .cursor_pointer()
-                        .on_click(move |_, w, cx| {
-                            on_in(
-                                tab_id,
-                                FyreInputEvent::EditControl {
-                                    node_id: nid,
-                                    state: FyreControlState::single_selection(opt_val.clone()),
-                                },
-                                w,
-                                cx,
-                            );
-                        })
-                        .child(opt),
-                );
-            }
-            row.into_any_element()
-        }
-        "TextField" | "SecureField" | "TextEditor" => {
-            let raw_val = node
-                .control_state
-                .as_ref()
-                .and_then(FyreControlState::as_text)
-                .or_else(|| node.attr("value"))
-                .unwrap_or("")
-                .to_owned();
-            let placeholder = node.attr("placeholder").unwrap_or("Type here...").to_owned();
-            let is_secure = node.tag == "SecureField";
-            let is_editor = node.tag == "TextEditor";
-            let shown = if raw_val.is_empty() {
-                placeholder
-            } else if is_secure {
-                "•".repeat(raw_val.chars().count())
-            } else {
-                raw_val.clone()
-            };
-            let is_placeholder = raw_val.is_empty();
-            let fh = handles.focus_handle(node.id, cx);
-            let nid = node.id;
-            let on_in_key = Arc::clone(&callbacks.on_input);
-            let on_in_focus = Arc::clone(&callbacks.on_input);
-            let cur_val = raw_val;
-
-            let mut el = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .px(px(10.0))
-                .py(px(if is_editor { 10.0 } else { 7.0 }))
-                .min_h(px(if is_editor { 76.0 } else { 34.0 }))
-                .w_full()
-                .bg(palette.surface_alt)
-                .border_1()
-                .border_color(if node.interaction_states.contains(FyreInteractionStates::FOCUS) {
-                    palette.accent
-                } else {
-                    palette.border
-                })
-                .rounded(px(7.0))
-                .text_color(if is_placeholder { palette.text_muted } else { palette.text_primary })
-                .child(shown);
-            el = style.apply_to_div(el);
-            el.id(ElementId::Name(format!("fyre-input-{}", nid.0).into()))
-                .track_focus(&fh)
-                .cursor_pointer()
-                .on_click(move |_, w, cx| {
-                    fh.focus(w);
-                    on_in_focus(tab_id, FyreInputEvent::Focus { node_id: Some(nid) }, w, cx);
-                })
-                .on_key_down(move |ev: &KeyDownEvent, w, cx| {
-                    let mut next = cur_val.clone();
-                    if ev.keystroke.key == "backspace" {
-                        next.pop();
-                    } else if let Some(ref kc) = ev.keystroke.key_char
-                        && !kc.chars().any(char::is_control)
-                    {
-                        next.push_str(kc);
                     } else {
-                        return;
+                        on_in(tab_id, FyreInputEvent::Activate { node_id: nid }, w, cx);
                     }
-                    on_in_key(
-                        tab_id,
-                        FyreInputEvent::EditControl {
-                            node_id: nid,
-                            state: FyreControlState::text(next),
-                        },
-                        w,
-                        cx,
-                    );
-                })
-                .into_any_element()
+                });
+            }
+            stateful.into_any_element()
         }
         _ => div().into_any_element(),
     }
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn render_media_and_shape_leaf(
-    node: &FyreNode,
-    style: &GpuiResolvedStyle,
-    node_text: &str,
-    my_z: i64,
-    geometry: &Arc<GeometrySnapshot>,
-    palette: GpuiThemePalette,
-    attr_diags: &mut Vec<FyreDiagnostic>,
-) -> AnyElement {
-    match node.tag.as_str() {
-        "ProgressView" | "Gauge" => {
-            let (min_v, max_v) =
-                SafeAttributes::closed_range(node.id, &node.attributes, 0.0, 100.0, attr_diags);
-            let total = SafeAttributes::non_negative_f64(
-                node.id,
-                "total",
-                node.attr("total"),
-                max_v,
-                attr_diags,
-            )
-            .max(min_v + 0.001);
-            let value =
-                SafeAttributes::finite_f64(node.id, "value", node.attr("value"), 0.0, attr_diags)
-                    .clamp(min_v, total);
-            let pct = ((value - min_v) / (total - min_v)).clamp(0.0, 1.0);
-            #[allow(clippy::cast_possible_truncation)]
-            let pct_f32 = pct as f32;
-            let label = node
-                .attr("label")
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{:.0}%", pct * 100.0));
-            let mut el = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .text_size(px(12.0))
-                        .text_color(palette.text_muted)
-                        .child(if node_text.is_empty() {
-                            label.clone()
-                        } else {
-                            node_text.to_owned()
-                        })
-                        .child(format!("{:.0}%", pct * 100.0)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(8.0))
-                        .bg(palette.surface_alt)
-                        .rounded_full()
-                        .overflow_hidden()
-                        .child(div().h_full().w(gpui::relative(pct_f32)).bg(palette.accent)),
-                );
-            el = style.apply_to_div(el);
-            attach_geometry_probe(el, node.id, my_z, Some(label), Arc::clone(geometry))
-                .into_any_element()
-        }
-        "Spinner" => {
-            let label = node.attr("label").unwrap_or("Loading...").to_owned();
-            let mut el = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .text_color(palette.accent)
-                .child("◌")
-                .child(div().text_color(palette.text_muted).child(label));
-            el = style.apply_to_div(el);
-            el.into_any_element()
-        }
-        "Canvas" => {
-            let w_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "width",
-                node.attr("width"),
-                260.0,
-                attr_diags,
-            );
-            let h_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "height",
-                node.attr("height"),
-                120.0,
-                attr_diags,
-            );
-            let fill_col = style
-                .shape_fill
-                .or_else(|| node.attr("fill").and_then(parse_color_str))
-                .unwrap_or(palette.accent);
-            let geo_clone = Arc::clone(geometry);
-            let nid = node.id;
-            let bar_values: Vec<f32> = node
-                .attr("data")
-                .map(|s| {
-                    s.split(',')
-                        .filter_map(|v| v.trim().parse::<f32>().ok())
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .collect()
-                })
-                .filter(|v: &Vec<f32>| !v.is_empty())
-                .unwrap_or_else(|| vec![0.35, 0.72, 0.55, 0.90, 0.64, 0.82]);
-
-            #[allow(clippy::cast_possible_truncation)]
-            let mut el = div()
-                .w(px(w_px as f32))
-                .h(px(h_px as f32))
-                .bg(palette.surface_alt)
-                .border_1()
-                .border_color(palette.border)
-                .rounded(px(8.0))
-                .overflow_hidden();
-            el = style.apply_to_div(el).child(
-                canvas(
-                    move |bounds: Bounds<Pixels>, _w, _cx| {
-                        geo_clone.update_node(
-                            nid,
-                            bounds_to_rect(bounds),
-                            true,
-                            my_z,
-                            None,
-                            None,
-                        );
-                        bounds
-                    },
-                    move |bounds: Bounds<Pixels>, _prepaint, window, _cx| {
-                        let count = bar_values.len().max(1);
-                        let bw = f32::from(bounds.size.width) / (count as f32);
-                        let bh = f32::from(bounds.size.height);
-                        for (i, &val) in bar_values.iter().enumerate() {
-                            let clamped = val.clamp(0.05, 1.0);
-                            let h = (bh - 16.0).max(4.0) * clamped;
-                            let rect = Bounds::new(
-                                Point::new(
-                                    bounds.origin.x + px((i as f32) * bw + 4.0),
-                                    bounds.origin.y + px(bh - h - 8.0),
-                                ),
-                                gpui::size(px((bw - 8.0).max(4.0)), px(h)),
-                            );
-                            window.paint_quad(fill(rect, fill_col));
-                        }
-                    },
-                )
-                .size_full(),
-            );
-            el.into_any_element()
-        }
-        "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" => {
-            let default_size = SafeAttributes::non_negative_f64(
-                node.id,
-                "size",
-                node.attr("size"),
-                56.0,
-                attr_diags,
-            );
-            let w_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "width",
-                node.attr("width"),
-                default_size,
-                attr_diags,
-            );
-            let h_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "height",
-                node.attr("height"),
-                default_size,
-                attr_diags,
-            );
-            let radius = SafeAttributes::non_negative_f64(
-                node.id,
-                "cornerRadius",
-                node.attr("cornerRadius"),
-                10.0,
-                attr_diags,
-            );
-            let fill_col = style
-                .shape_fill
-                .or_else(|| node.attr("fill").and_then(parse_color_str))
-                .unwrap_or(palette.accent);
-            let stroke_col = style
-                .shape_stroke
-                .or_else(|| node.attr("stroke").and_then(parse_color_str));
-            #[allow(clippy::cast_possible_truncation)]
-            let mut el = div().w(px(w_px as f32)).h(px(h_px as f32)).bg(fill_col);
-            match node.tag.as_str() {
-                "RoundedRectangle" => {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        el = el.rounded(px(radius as f32));
-                    }
-                }
-                "Circle" | "Capsule" => {
-                    el = el.rounded_full();
-                }
-                _ => {}
-            }
-            if let Some(sc) = stroke_col {
-                el = el.border_2().border_color(sc);
-            }
-            el = style.apply_to_div(el);
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
-        }
-        "Image" => {
-            let safe_src =
-                SafeAttributes::safe_url(node.id, "src", node.attr("src"), true, attr_diags);
-            let alt = node.attr("alt").unwrap_or("Image").to_owned();
-            let w_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "width",
-                node.attr("width"),
-                96.0,
-                attr_diags,
-            );
-            let h_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "height",
-                node.attr("height"),
-                64.0,
-                attr_diags,
-            );
-            let mut el = div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(palette.surface_alt)
-                .border_1()
-                .border_color(palette.border)
-                .rounded(px(8.0))
-                .overflow_hidden();
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                el = el.w(px(w_px as f32)).h(px(h_px as f32));
-            }
-            if let Some(src) = safe_src {
-                el = el.child(img(SharedString::from(src)).size_full());
-            } else {
-                el = el.text_size(px(12.0)).text_color(palette.text_muted).child(alt);
-            }
-            el = style.apply_to_div(el);
-            attach_geometry_probe(el, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
-        }
-        "Svg" => {
-            let path = node
-                .attr("path")
-                .or_else(|| node.attr("src"))
-                .unwrap_or("fyre-mark.svg")
-                .to_owned();
-            let w_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "width",
-                node.attr("width"),
-                32.0,
-                attr_diags,
-            );
-            let h_px = SafeAttributes::non_negative_f64(
-                node.id,
-                "height",
-                node.attr("height"),
-                32.0,
-                attr_diags,
-            );
-            #[allow(clippy::cast_possible_truncation)]
-            let mut svg_el =
-                svg().path(SharedString::from(path)).w(px(w_px as f32)).h(px(h_px as f32));
-            if let Some(col) = node.attr("color").and_then(parse_color_str).or(style.text_color) {
-                svg_el = svg_el.text_color(col);
-            }
-            let mut wrap = div().flex().items_center().justify_center();
-            wrap = style.apply_to_div(wrap).child(svg_el);
-            attach_geometry_probe(wrap, node.id, my_z, None, Arc::clone(geometry))
-                .into_any_element()
-        }
-        _ => div().into_any_element(),
-    }
-}
-
-/// Attaches a zero-paint GPUI `canvas(...)` prepaint bounds observer onto `el` so
-/// `GeometrySnapshot` receives live pixel layout rects directly from GPUI's layout engine (`SPEC.md` §3.6 & §10.4).
-fn attach_geometry_probe(
-    el: Div,
+/// Attaches a zero-paint GPUI `canvas(...)` prepaint bounds observer onto any `Div` or
+/// `Stateful<Div>` WITHOUT clobbering `.absolute()` positioning (`SPEC.md` §3.6 & §10.4).
+pub(crate) fn attach_geometry_probe_to<E: ParentElement + Styled>(
+    mut el: E,
     node_id: FyreNodeId,
     z_order: i64,
     rendered_text: Option<String>,
     geometry: Arc<GeometrySnapshot>,
-) -> Div {
-    el.relative().child(
+) -> E {
+    if el.style().position.is_none() {
+        el = el.relative();
+    }
+    el.child(
         canvas(
             move |bounds: Bounds<Pixels>, _w, _cx| {
                 geometry.update_node(
@@ -2532,7 +2841,7 @@ fn attach_geometry_probe(
     )
 }
 
-fn bounds_to_rect(bounds: Bounds<Pixels>) -> FyreRect {
+pub(crate) fn bounds_to_rect(bounds: Bounds<Pixels>) -> FyreRect {
     FyreRect::new(
         f64::from(f32::from(bounds.origin.x)),
         f64::from(f32::from(bounds.origin.y)),
@@ -2555,11 +2864,21 @@ fn find_template_slot_child(
     })
 }
 
+/// Maps GPUI's OS [`WindowAppearance`] to Fyre's [`FyreColorScheme`].
+#[must_use]
+pub const fn window_appearance_to_color_scheme(appearance: WindowAppearance) -> FyreColorScheme {
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => FyreColorScheme::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => FyreColorScheme::Dark,
+    }
+}
+
 /// Ready-to-mount GPUI [`Render`] view hosting a live [`FyreEngine`] tab (`SPEC.md` §12.2 starter).
 pub struct FyreRootView<H: FyreHost + 'static = LocalVmlMockHost> {
     pub engine: Arc<Mutex<FyreEngine<H>>>,
     pub tab_id: FyreTabId,
     pub handles: GpuiHandleCache,
+    _window_subscriptions: Vec<Subscription>,
     #[cfg(debug_assertions)]
     pub show_debug_diagnostics: bool,
     #[cfg(debug_assertions)]
@@ -2573,11 +2892,75 @@ impl<H: FyreHost + 'static> FyreRootView<H> {
             engine,
             tab_id,
             handles: GpuiHandleCache::default(),
+            _window_subscriptions: Vec::new(),
             #[cfg(debug_assertions)]
             show_debug_diagnostics: false,
             #[cfg(debug_assertions)]
             highlight_node_id: None,
         }
+    }
+
+    /// Creates a [`FyreRootView`] wired to live `observe_window_bounds` and
+    /// `observe_window_appearance` observers so `viewport_size`, `scale_factor`, and OS color
+    /// scheme stay synchronized with `FyreEngine` / `crane-mock`.
+    #[must_use]
+    pub fn new_with_window(
+        engine: Arc<Mutex<FyreEngine<H>>>,
+        tab_id: FyreTabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self
+    where
+        H: Send,
+    {
+        sync_engine_viewport_from_window(&engine, tab_id, window);
+        let bounds_sub = cx.observe_window_bounds(window, |view, window, cx| {
+            sync_engine_viewport_from_window(&view.engine, view.tab_id, window);
+            cx.notify();
+        });
+        let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
+            let scheme = window_appearance_to_color_scheme(window.appearance());
+            let mut guard =
+                view.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.set_color_scheme(scheme);
+            cx.notify();
+        });
+        let mut view = Self::new(engine, tab_id);
+        view._window_subscriptions.push(bounds_sub);
+        view._window_subscriptions.push(appearance_sub);
+        view
+    }
+}
+
+fn sync_engine_viewport_from_window<H: FyreHost>(
+    engine: &Arc<Mutex<FyreEngine<H>>>,
+    tab_id: FyreTabId,
+    window: &Window,
+) {
+    let vp = window.viewport_size();
+    let scale = f64::from(window.scale_factor());
+    let w = f64::from(f32::from(vp.width));
+    let h = f64::from(f32::from(vp.height));
+    if w > 0.0 && h > 0.0 {
+        let mut guard = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refresh_rate_hz = guard.host().client_profile().refresh_rate;
+        guard.set_viewport(
+            tab_id,
+            fyre_bridge::FyreViewportMetrics {
+                width: w,
+                height: h,
+                scale_factor: scale,
+                refresh_rate_hz: f64::from(refresh_rate_hz),
+            },
+        );
+        let mut profile = guard.host().client_profile().clone();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            profile.width = w.round() as u32;
+            profile.height = h.round() as u32;
+        }
+        profile.scale = scale;
+        guard.set_client_profile(profile);
     }
 }
 
@@ -2600,80 +2983,90 @@ impl<H: FyreHost + Send + 'static> Render for FyreRootView<H> {
 
         let callbacks = FyreRenderCallbacks {
             on_input: Arc::new(move |tid, ev, _w, cx| {
-                if let Ok(mut guard) = eng_in.lock() {
+                {
+                    let mut guard = eng_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.dispatch_input(tid, ev);
                 }
                 let _ = e1.update(cx, |_, cx| cx.notify());
             }),
             on_navigate: Arc::new(move |tid, url, _w, cx| {
-                if let Ok(mut guard) = eng_nav.lock() {
+                {
+                    let mut guard =
+                        eng_nav.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.navigate(tid, &url);
                 }
                 let _ = e2.update(cx, |_, cx| cx.notify());
             }),
             on_lifecycle_action: Arc::new(move |tid, act, _w, cx| {
-                if let Ok(mut guard) = eng_life.lock() {
+                {
+                    let mut guard =
+                        eng_life.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.trigger_lifecycle_action(tid, &act);
                 }
                 let _ = e3.update(cx, |_, cx| cx.notify());
             }),
             on_dialog_respond: Arc::new(move |tid, req_id, resp, _w, cx| {
-                if let Ok(mut guard) = eng_dlg.lock() {
+                {
+                    let mut guard =
+                        eng_dlg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.respond_dialog(tid, req_id, resp);
                 }
                 let _ = e4.update(cx, |_, cx| cx.notify());
             }),
             on_dismiss_modal: Arc::new(move |tid, _w, cx| {
-                if let Ok(mut guard) = eng_mod.lock() {
+                {
+                    let mut guard =
+                        eng_mod.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.dismiss_modal(tid);
                 }
                 let _ = e5.update(cx, |_, cx| cx.notify());
             }),
             on_dismiss_banner: Arc::new(move |tid, _w, cx| {
-                if let Ok(mut guard) = eng_ban.lock()
-                    && let Some(s) = guard.session_mut(tid)
                 {
-                    s.navigation.dismiss_error_banner();
+                    let mut guard =
+                        eng_ban.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(s) = guard.session_mut(tid) {
+                        s.navigation.dismiss_error_banner();
+                    }
                 }
                 let _ = e6.update(cx, |_, cx| cx.notify());
             }),
         };
 
-        let mut root = div().relative().size_full();
-        if let Ok(mut guard) = self.engine.lock() {
-            let tree = render_tab_tree(
-                &mut *guard,
-                self.tab_id,
-                &mut self.handles,
-                &callbacks,
-                window,
-                cx,
-            );
-            root = root.child(tree);
+        let mut root = div().relative().flex().flex_col().size_full().min_h_0().min_w_0();
+        let mut guard = self.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tree = render_tab_tree(
+            &mut *guard,
+            self.tab_id,
+            &mut self.handles,
+            &callbacks,
+            window,
+            cx,
+        );
+        root = root.child(tree);
 
-            #[cfg(debug_assertions)]
-            if self.show_debug_diagnostics {
-                root = root.child(crate::devtools::FyreDiagnosticsOverlay::render(
-                    guard.diagnostics().entries(),
-                    true,
-                ));
-            }
-            #[cfg(debug_assertions)]
-            if let Some(hid) = self.highlight_node_id
-                && let Some(session) = guard.session(self.tab_id)
-                && let Some(rect) = session.geometry.layout_box(hid)
+        #[cfg(debug_assertions)]
+        if self.show_debug_diagnostics {
+            root = root.child(crate::devtools::FyreDiagnosticsOverlay::render(
+                guard.diagnostics().entries(),
+                true,
+            ));
+        }
+        #[cfg(debug_assertions)]
+        if let Some(hid) = self.highlight_node_id
+            && let Some(session) = guard.session(self.tab_id)
+            && let Some(rect) = session.geometry.layout_box(hid)
+        {
+            let tag = session.store.get(hid).map_or("Node", |n| n.tag.as_str());
+            #[allow(clippy::cast_possible_truncation)]
             {
-                let tag = session.store.get(hid).map_or("Node", |n| n.tag.as_str());
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    root = root.child(crate::devtools::FyreNodeHighlightOverlay::render(
-                        tag,
-                        rect.x as f32,
-                        rect.y as f32,
-                        rect.width as f32,
-                        rect.height as f32,
-                    ));
-                }
+                root = root.child(crate::devtools::FyreNodeHighlightOverlay::render(
+                    tag,
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.width as f32,
+                    rect.height as f32,
+                ));
             }
         }
         root

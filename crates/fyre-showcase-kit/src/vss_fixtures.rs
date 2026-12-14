@@ -13,6 +13,7 @@ pub const TOKENS_VSS: &str = r#"/* Fyre Shared Design Tokens (text/vss) */
     --text-muted: #94a3b8;
     --accent-brand: #ff5a1f;
     --accent-sky: #38bdf8;
+    --accent-code: #38bdf8;
     --accent-emerald: #10b981;
     --accent-amber: #f59e0b;
     --radius-card: 12;
@@ -28,6 +29,7 @@ pub const TOKENS_VSS: &str = r#"/* Fyre Shared Design Tokens (text/vss) */
         --text-primary: #0f172a;
         --text-muted: #475569;
         --accent-brand: #ea580c;
+        --accent-code: #0369a1;
     }
 }
 "#;

@@ -205,7 +205,12 @@ impl FyreNodeStore {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
-            if node.kind == FyreNodeKind::Text {
+            let has_inline_fallback = node.kind == FyreNodeKind::Element
+                && !node.text.is_empty()
+                && !node.child_ids.iter().any(|cid| {
+                    self.nodes.get(cid).is_some_and(|c| c.kind == FyreNodeKind::Text)
+                });
+            if node.kind == FyreNodeKind::Text || has_inline_fallback {
                 out.push_str(&node.text);
             }
             for &cid in node.child_ids.iter().rev() {
@@ -246,14 +251,21 @@ impl FyreNodeStore {
                     let Some(node) = self.nodes.get(&id) else {
                         continue;
                     };
-                    stack.push(Task::Build(id, node.child_ids.len()));
-                    for &cid in node.child_ids.iter().rev() {
+                    let valid_children: Vec<FyreNodeId> = node
+                        .child_ids
+                        .iter()
+                        .copied()
+                        .filter(|cid| self.nodes.contains_key(cid))
+                        .collect();
+                    stack.push(Task::Build(id, valid_children.len()));
+                    for cid in valid_children.into_iter().rev() {
                         stack.push(Task::Visit(cid));
                     }
                 }
                 Task::Build(id, count) => {
                     let node = self.nodes.get(&id)?;
-                    let children = built.split_off(built.len() - count);
+                    let start = built.len().saturating_sub(count);
+                    let children = built.split_off(start);
                     built.push(FyreSubtreeNode {
                         id: node.id,
                         kind: node.kind,
@@ -440,11 +452,31 @@ impl FyreNodeStore {
                     }
                 }
                 RenderOp::SetText { node_id, text } => {
+                    let mut child_ids = Vec::new();
                     if let Some(node) = self.nodes.get_mut(node_id) {
                         node.text.clone_from(text);
+                        if node.kind == FyreNodeKind::Element {
+                            child_ids = node.child_ids.clone();
+                        }
                         self.dirty_nodes.insert(*node_id);
                         if let Some(pid) = node.parent_id {
                             self.dirty_nodes.insert(pid);
+                        }
+                    }
+                    if !child_ids.is_empty() {
+                        let mut updated_first = false;
+                        for cid in child_ids {
+                            if let Some(child) = self.nodes.get_mut(&cid)
+                                && child.kind == FyreNodeKind::Text
+                            {
+                                if !updated_first {
+                                    child.text.clone_from(text);
+                                    updated_first = true;
+                                } else {
+                                    child.text.clear();
+                                }
+                                self.dirty_nodes.insert(cid);
+                            }
                         }
                     }
                 }

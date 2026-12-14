@@ -1,17 +1,21 @@
-//! Native GPUI [`ShowcaseView`] (`impl gpui::Render`) hosting the branded 16-route sidebar,
-//! toolbar, live composable Fyre VML viewport, and collapsible 3-tab syntax-highlighted Source
-//! Inspector (`VML` / `gpui.vss` / `tokens.vss`) + Copy button.
+//! Native GPUI [`ShowcaseView`] (`impl gpui::Render`) hosting the branded 16-route sidebar
+//! (with full-color polychrome Faceted Glass Planes mark), toolbar, live composable Fyre VML
+//! viewport with intact flexbox clipping chain, live `/resiliency` diagnostics readout, window
+//! titlebar / resize / appearance observers, macOS menu actions, and collapsible 3-tab
+//! syntax-highlighted monospace Source Inspector (`VML` / `gpui.vss` / `tokens.vss`) + Copy.
 
 use std::sync::Arc;
 
 use fyre_bridge::{FyreColorScheme, FyreHost};
 use fyre_gpui::{
     FyreRenderCallbacks, GpuiHandleCache, GpuiThemePalette, render_tab_tree,
+    resolve_platform_font_family, window_appearance_to_color_scheme,
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, ElementId, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, Rgba, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, svg,
+    AnyElement, ClipboardItem, Context, ElementId, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, Rgba, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img,
+    px,
 };
 
 use crate::controller::{
@@ -19,23 +23,95 @@ use crate::controller::{
 };
 use crate::routes::SHOWCASE_ROUTES;
 
+/// Native macOS / desktop menu and keyboard shortcut actions for the Fyre GPUI Showcase app.
+pub mod showcase_actions {
+    gpui::actions!(
+        fyre_showcase,
+        [
+            Quit,
+            CloseWindow,
+            ToggleInspector,
+            ToggleColorScheme,
+            ReloadRoute,
+            GoBack,
+            GoForward,
+        ]
+    );
+}
+
+pub use showcase_actions::{
+    CloseWindow, GoBack, GoForward, Quit, ReloadRoute, ToggleColorScheme, ToggleInspector,
+};
+
 /// Root GPUI view for the interactive 16-route Fyre GPUI Showcase application.
 pub struct ShowcaseView {
     pub controller: ShowcaseController,
-    handles: GpuiHandleCache,
+    pub handles: GpuiHandleCache,
     sidebar_scroll: ScrollHandle,
     inspector_scroll: ScrollHandle,
+    root_focus: Option<FocusHandle>,
+    last_window_title: String,
+    _window_subscriptions: Vec<Subscription>,
 }
 
 impl ShowcaseView {
+    /// Creates a [`ShowcaseView`] for headless or embedded tests (without window observers).
     #[must_use]
     pub fn new(initial_route: &str, inspector_open: bool) -> Self {
+        let controller = ShowcaseController::new(initial_route, inspector_open);
         Self {
-            controller: ShowcaseController::new(initial_route, inspector_open),
+            controller,
             handles: GpuiHandleCache::default(),
             sidebar_scroll: ScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
+            root_focus: None,
+            last_window_title: String::new(),
+            _window_subscriptions: Vec::new(),
         }
+    }
+
+    /// Creates a live desktop [`ShowcaseView`] wired to `observe_window_bounds`,
+    /// `observe_window_appearance`, live window titlebar syncing, and keyboard focus.
+    #[must_use]
+    pub fn new_with_window(
+        initial_route: &str,
+        inspector_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(initial_route, inspector_open);
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        view.root_focus = Some(focus);
+
+        // Sync initial window bounds, scale factor, and titlebar.
+        let vp = window.viewport_size();
+        view.controller.sync_window_viewport(
+            f64::from(f32::from(vp.width)),
+            f64::from(f32::from(vp.height)),
+            f64::from(window.scale_factor()),
+        );
+        let title = view.controller.window_title();
+        window.set_window_title(&title);
+        view.last_window_title = title;
+
+        let bounds_sub = cx.observe_window_bounds(window, |view, window, cx| {
+            let vp = window.viewport_size();
+            view.controller.sync_window_viewport(
+                f64::from(f32::from(vp.width)),
+                f64::from(f32::from(vp.height)),
+                f64::from(window.scale_factor()),
+            );
+            cx.notify();
+        });
+        let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
+            let scheme = window_appearance_to_color_scheme(window.appearance());
+            view.controller.sync_window_appearance(scheme);
+            cx.notify();
+        });
+        view._window_subscriptions.push(bounds_sub);
+        view._window_subscriptions.push(appearance_sub);
+        view
     }
 
     fn token_color(kind: HighlightTokenKind, scheme: FyreColorScheme) -> Hsla {
@@ -64,23 +140,17 @@ impl ShowcaseView {
 
     #[inline(never)]
     fn render_sidebar(&self, palette: GpuiThemePalette, cx: &mut Context<Self>) -> AnyElement {
-        let mut route_list = div()
-            .id(ElementId::Name("showcase-sidebar-scroll".into()))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap(px(2.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.sidebar_scroll);
+        let mut route_items = div().flex().flex_col().gap(px(2.0)).w_full().flex_shrink_0();
 
         for route in &SHOWCASE_ROUTES {
             let is_active = self.controller.current_path == route.path;
             let route_path = route.path;
             let row_bg = if is_active { palette.accent } else { palette.surface_bg };
+            let hover_bg = if is_active { palette.accent } else { palette.surface_alt };
             let row_fg = if is_active { palette.accent_text } else { palette.text_primary };
             let sub_fg = if is_active { palette.accent_text } else { palette.text_muted };
 
-            route_list = route_list.child(
+            route_items = route_items.child(
                 div()
                     .id(ElementId::Name(format!("nav-route-{}", route.index).into()))
                     .flex()
@@ -91,6 +161,7 @@ impl ShowcaseView {
                     .bg(row_bg)
                     .text_color(row_fg)
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(move |view, _ev, _w, cx| {
                         view.controller.navigate(route_path);
                         cx.notify();
@@ -109,11 +180,23 @@ impl ShowcaseView {
             );
         }
 
+        let route_list = div()
+            .id(ElementId::Name("showcase-sidebar-scroll".into()))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
+            .child(route_items);
+
         div()
             .flex()
             .flex_col()
             .w(px(236.0))
             .h_full()
+            .min_h_0()
+            .flex_shrink_0()
             .p(px(12.0))
             .gap(px(10.0))
             .bg(palette.surface_bg)
@@ -128,11 +211,13 @@ impl ShowcaseView {
                     .pb(px(8.0))
                     .border_b_1()
                     .border_color(palette.border)
+                    .flex_shrink_0()
                     .child(
-                        svg()
-                            .path(SharedString::from("fyre-mark.svg"))
+                        // Full-color polychrome Faceted Glass Planes mark via `gpui::img()`!
+                        img(SharedString::from("fyre-mark.svg"))
                             .size(px(28.0))
-                            .text_color(palette.accent),
+                            .object_fit(ObjectFit::Contain)
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()
@@ -170,12 +255,14 @@ impl ShowcaseView {
             FyreColorScheme::Light => "Light",
         };
         let inspector_open = self.controller.inspector_open;
+        let hover_border = palette.accent;
 
         div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
+            .flex_shrink_0()
             .px(px(14.0))
             .py(px(8.0))
             .gap(px(10.0))
@@ -188,6 +275,7 @@ impl ShowcaseView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
+                    .min_w_0()
                     .child(
                         div()
                             .id(ElementId::Name("tb-back".into()))
@@ -195,7 +283,10 @@ impl ShowcaseView {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(palette.surface_alt)
+                            .border_1()
+                            .border_color(palette.border)
                             .cursor_pointer()
+                            .hover(move |s| s.border_color(hover_border))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let _ = view.controller.go_back();
                                 cx.notify();
@@ -209,7 +300,10 @@ impl ShowcaseView {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(palette.surface_alt)
+                            .border_1()
+                            .border_color(palette.border)
                             .cursor_pointer()
+                            .hover(move |s| s.border_color(hover_border))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let _ = view.controller.go_forward();
                                 cx.notify();
@@ -223,7 +317,10 @@ impl ShowcaseView {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(palette.surface_alt)
+                            .border_1()
+                            .border_color(palette.border)
                             .cursor_pointer()
+                            .hover(move |s| s.border_color(hover_border))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.controller.reload();
                                 cx.notify();
@@ -237,6 +334,9 @@ impl ShowcaseView {
                             .rounded(px(6.0))
                             .bg(palette.surface_alt)
                             .text_size(px(12.0))
+                            .font_family(SharedString::from(resolve_platform_font_family(
+                                "monospace",
+                            )))
                             .text_color(palette.text_primary)
                             .child(format!("fyre://gpui{}", self.controller.current_path)),
                     ),
@@ -247,6 +347,7 @@ impl ShowcaseView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
+                    .flex_shrink_0()
                     .child(
                         div()
                             .px(px(8.0))
@@ -264,8 +365,11 @@ impl ShowcaseView {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(palette.surface_alt)
+                            .border_1()
+                            .border_color(palette.border)
                             .text_size(px(12.0))
                             .cursor_pointer()
+                            .hover(move |s| s.border_color(hover_border))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.controller.toggle_color_scheme();
                                 cx.notify();
@@ -279,6 +383,12 @@ impl ShowcaseView {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(if inspector_open { palette.accent } else { palette.surface_alt })
+                            .border_1()
+                            .border_color(if inspector_open {
+                                palette.accent
+                            } else {
+                                palette.border
+                            })
                             .text_color(if inspector_open {
                                 palette.accent_text
                             } else {
@@ -305,6 +415,7 @@ impl ShowcaseView {
     ) -> AnyElement {
         let active_tab = self.controller.inspector_tab;
         let raw_source = self.controller.active_inspector_source();
+        let mono_font = SharedString::from(resolve_platform_font_family("monospace"));
 
         let mut tab_bar = div().flex().flex_row().items_center().gap(px(4.0));
         for tab in InspectorTab::all() {
@@ -349,39 +460,59 @@ impl ShowcaseView {
             }))
             .child("Copy");
 
-        let mut code_lines = div()
+        let mut code_content = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(10.0))
+            .flex_shrink_0()
+            .font_family(mono_font);
+
+        for (idx, line) in raw_source.lines().enumerate() {
+            let spans = highlight_source_line(line, active_tab);
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .text_size(px(11.0))
+                .whitespace_nowrap();
+            row = row.child(
+                div()
+                    .w(px(28.0))
+                    .flex_shrink_0()
+                    .text_color(palette.text_muted)
+                    .child(format!("{:>3}", idx + 1)),
+            );
+            let mut line_text = div().flex().flex_row().whitespace_nowrap();
+            for sp in spans {
+                line_text = line_text.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(Self::token_color(sp.kind, scheme))
+                        .child(sp.text),
+                );
+            }
+            code_content = code_content.child(row.child(line_text));
+        }
+
+        let code_lines = div()
             .id(ElementId::Name("insp-code-scroll".into()))
             .flex()
             .flex_col()
             .flex_1()
-            .gap(px(2.0))
-            .p(px(10.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.inspector_scroll);
-
-        for (idx, line) in raw_source.lines().enumerate() {
-            let spans = highlight_source_line(line, active_tab);
-            let mut row = div().flex().flex_row().gap(px(8.0)).text_size(px(11.0));
-            row = row.child(
-                div()
-                    .w(px(28.0))
-                    .text_color(palette.text_muted)
-                    .child(format!("{:>3}", idx + 1)),
-            );
-            let mut line_text = div().flex().flex_row().flex_1();
-            for sp in spans {
-                line_text = line_text.child(
-                    div().text_color(Self::token_color(sp.kind, scheme)).child(sp.text),
-                );
-            }
-            code_lines = code_lines.child(row.child(line_text));
-        }
+            .min_h_0()
+            .min_w_0()
+            .overflow_scroll()
+            .track_scroll(&self.inspector_scroll)
+            .child(code_content);
 
         let mut inspector_panel = div()
             .flex()
             .flex_col()
             .w(px(420.0))
             .h_full()
+            .min_h_0()
+            .flex_shrink_0()
             .bg(palette.surface_bg)
             .border_l_1()
             .border_color(palette.border)
@@ -391,6 +522,7 @@ impl ShowcaseView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .p(px(8.0))
                     .border_b_1()
                     .border_color(palette.border)
@@ -402,6 +534,7 @@ impl ShowcaseView {
         if let Some(ref banner) = self.controller.status_banner {
             inspector_panel = inspector_panel.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(6.0))
                     .border_t_1()
@@ -414,10 +547,62 @@ impl ShowcaseView {
 
         inspector_panel.into_any_element()
     }
+
+    #[inline(never)]
+    fn render_resiliency_diagnostics_strip(&self, palette: GpuiThemePalette) -> AnyElement {
+        let entries = self.controller.engine.diagnostics().entries();
+        let mono_font = SharedString::from(resolve_platform_font_family("monospace"));
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .max_h(px(176.0))
+            .p(px(12.0))
+            .gap(px(4.0))
+            .bg(palette.surface_bg)
+            .border_t_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.accent)
+                    .child(format!(
+                        "Live Guardrail Diagnostics Captured ({} active)",
+                        entries.len()
+                    )),
+            );
+
+        for d in entries.iter().take(8) {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .text_size(px(11.0))
+                    .font_family(mono_font.clone())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.warning)
+                            .flex_shrink_0()
+                            .child(format!("[{}]", d.code)),
+                    )
+                    .child(div().text_color(palette.text_muted).child(d.message.clone())),
+            );
+        }
+        list.into_any_element()
+    }
 }
 
 impl Render for ShowcaseView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let next_title = self.controller.window_title();
+        if next_title != self.last_window_title {
+            window.set_window_title(&next_title);
+            self.last_window_title = next_title;
+        }
+
         let scheme = self.controller.engine.host().client_profile().color_scheme;
         let palette = GpuiThemePalette::for_scheme(scheme);
         let entity_handle = cx.entity().downgrade();
@@ -445,6 +630,7 @@ impl Render for ShowcaseView {
                 on_lifecycle_action: Arc::new(move |tab, action, _w, app| {
                     let _ = h_lc.update(app, |view, cx| {
                         let _ = view.controller.engine.trigger_lifecycle_action(tab, &action);
+                        view.controller.sync_current_path();
                         cx.notify();
                     });
                 }),
@@ -454,9 +640,9 @@ impl Render for ShowcaseView {
                         cx.notify();
                     });
                 }),
-                on_dismiss_modal: Arc::new(move |tab, _w, app| {
+                on_dismiss_modal: Arc::new(move |_tab, _w, app| {
                     let _ = h_modal.update(app, |view, cx| {
-                        let _ = view.controller.engine.dismiss_modal(tab);
+                        let _ = view.controller.dismiss_modal();
                         cx.notify();
                     });
                 }),
@@ -483,25 +669,84 @@ impl Render for ShowcaseView {
             cx,
         );
 
+        let mut viewport_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(fyre_body);
+
+        if self.controller.current_path == "/resiliency" {
+            viewport_col = viewport_col.child(self.render_resiliency_diagnostics_strip(palette));
+        }
+
         let mut content_row = div()
             .flex()
             .flex_row()
             .flex_1()
-            .size_full()
+            .w_full()
+            .min_h_0()
+            .min_w_0()
             .overflow_hidden()
-            .child(div().flex_1().size_full().overflow_hidden().child(fyre_body));
+            .child(viewport_col);
 
         if self.controller.inspector_open {
             content_row = content_row.child(self.render_inspector(scheme, palette, cx));
         }
 
-        div()
+        let mut root = div()
             .flex()
             .flex_row()
             .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
             .bg(palette.canvas_bg)
             .text_color(palette.text_primary)
+            .on_action(cx.listener(|_view, _: &CloseWindow, window, _cx| {
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|view, _: &ToggleInspector, _window, cx| {
+                view.controller.inspector_open = !view.controller.inspector_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ToggleColorScheme, _window, cx| {
+                view.controller.toggle_color_scheme();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &ReloadRoute, _window, cx| {
+                view.controller.reload();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &GoBack, _window, cx| {
+                let _ = view.controller.go_back();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|view, _: &GoForward, _window, cx| {
+                let _ = view.controller.go_forward();
+                cx.notify();
+            }))
             .child(sidebar)
-            .child(div().flex().flex_col().flex_1().size_full().child(toolbar).child(content_row))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(toolbar)
+                    .child(content_row),
+            );
+
+        if let Some(ref fh) = self.root_focus {
+            root = root.track_focus(fh);
+        }
+
+        root
     }
 }

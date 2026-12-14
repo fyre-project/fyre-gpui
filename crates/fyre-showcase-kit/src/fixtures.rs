@@ -103,7 +103,7 @@ pub fn route_counter(state: &ShowcaseState) -> String {
       <Card style=".p(20) .gap(14)">
         <Heading level="2">Interactive Counter (Incremental RenderOp Diffs)</Heading>
         <HStack style=".items_center() .gap(16)">
-          <Text id="counter-value" style=".text_size(36) .font_weight(bold) .text_color(#ff5a1f)">{count}</Text>
+          <Text id="counter-value" style=".text_size(36) .font_weight(bold) .text_color(var(--accent-brand))">{count}</Text>
           <Text id="counter-caption" class="muted">Updated via atomic SetText + SetAttribute commits without re-mounting the tree.</Text>
         </HStack>
         <HStack style=".gap(10)">
@@ -165,8 +165,8 @@ pub fn route_desktop_native(profile: &FyreClientProfile, accept_header: &str) ->
 
       <Card style=".p(16) .gap(10)">
         <Heading level="2">Live Negotiated Accept Header</Heading>
-        <Div style=".p(12) .bg(#0f172a) .rounded(8) .border_1() .border_color(#334155)">
-          <Text id="accept-header-value" style=".font_family(monospace) .text_size(12) .text_color(#38bdf8)">{accept_escaped}</Text>
+        <Div style=".p(12) .bg(var(--surface-elevated)) .rounded(8) .border_1() .border_color(var(--border-subtle))">
+          <Text id="accept-header-value" style=".font_family(monospace) .text_size(12) .text_color(var(--accent-code))">{accept_escaped}</Text>
         </Div>
       </Card>
 
@@ -253,15 +253,15 @@ pub fn route_vss() -> String {
     )
 }
 
-/// Route 4: `/typography` — Heading hierarchy, font weights, alignment, truncation, and `<FontFace>`.
+/// Route 4: `/typography` — Heading hierarchy, font weights, alignment, truncation, and system monospace.
 #[must_use]
 pub fn route_typography() -> String {
     doc(
         "Typography & Fonts",
-        r#"    <FontFace family="FyreDisplay" weight="700" style="normal" data="data:font/ttf;base64,AAEAAAABAAAAAAAAAAAAAAAA" />"#,
+        "",
         r#"      <VStack class="hero-card">
         <Heading level="1" class="hero-title">Typography &amp; Web Fonts</Heading>
-        <Text class="muted">GPU-rasterized text runs via GPUI TextSystem with Heading H1–H6, Label, font weights, alignment, and &lt;FontFace&gt;.</Text>
+        <Text class="muted">GPU-rasterized text runs via GPUI TextSystem with Heading H1–H4, Label, font weights, alignment, and native monospace mapping.</Text>
       </VStack>
 
       <Card style=".p(16) .gap(10)">
@@ -275,8 +275,8 @@ pub fn route_typography() -> String {
         <Text style=".font_weight(medium)">Medium (500) · Emphasized interface labels</Text>
         <Text style=".font_weight(bold)">Bold (700) · Key numerical readouts</Text>
         <Text style=".italic() .underline()">Italic + Underlined typographic accents</Text>
-        <Text style=".line_through() .text_color(#94a3b8)">Strikethrough deprecated value</Text>
-        <Text style=".font_family(monospace) .text_size(13) .text_color(#38bdf8)">fn render_gpu(frame: &amp;mut Frame) -&gt; AnyElement</Text>
+        <Text style=".line_through() .text_color(var(--text-muted))">Strikethrough deprecated value</Text>
+        <Text style=".font_family(monospace) .text_size(13) .text_color(var(--accent-code))">fn render_gpu(frame: &amp;mut Frame) -&gt; AnyElement</Text>
         <HStack style=".gap(12) .items_center()">
           <Label icon="⚡">Icon-prefixed Label</Label>
           <Label icon="🎨">Color-token Label</Label>
@@ -337,7 +337,7 @@ pub fn route_forms(state: &ShowcaseState) -> String {
         <Text class="muted">Dispatches EditControl + $binding AttributeMutation events back to crane-mock.</Text>
       </VStack>
 
-      <Form style=".gap(14) .p(16) .bg(#131b2e) .rounded(12) .border_1() .border_color(#334155)">
+      <Form style=".gap(14) .p(16) .bg(var(--surface-card)) .rounded(12) .border_1() .border_color(var(--border-subtle))">
         <Grid columns="2" style=".gap(12)">
           <VStack style=".gap(6)">
             <Label>Display Name (TextField)</Label>
@@ -364,12 +364,13 @@ pub fn route_forms(state: &ShowcaseState) -> String {
 
         <HStack style=".gap(16) .items_center()">
           <Radio id="form-radio-high" name="quality" value="high" checked="{rh}">Quality: High</Radio>
-          <Radio id="form-radio-ultra" name="quality" value="ultra" checked="{ru}">Quality: Ultra ({radio})</Radio>
+          <Radio id="form-radio-ultra" name="quality" value="ultra" checked="{ru}">Quality: Ultra</Radio>
+          <Text id="form-radio-status" class="muted">Active quality: {radio}</Text>
         </HStack>
 
         <Grid columns="3" style=".gap(12)">
           <VStack style=".gap(6)">
-            <Label>Surface Blur ({blur_pct}%)</Label>
+            <Label id="form-blur-label">Surface Blur ({blur_pct}%)</Label>
             <Slider id="form-slider" value="{slider:.2}" min="0" max="1" step="0.05" />
           </VStack>
           <VStack style=".gap(6)">
@@ -408,7 +409,7 @@ pub fn route_indicators(state: &ShowcaseState) -> String {
 
       <Card style=".p(16) .gap(12)">
         <HStack style=".items_center() .justify_between()">
-          <Heading level="2">Shader Pipeline Warmup ({pct}%)</Heading>
+          <Heading id="indicator-heading" level="2">Shader Pipeline Warmup ({pct}%)</Heading>
           <HStack style=".gap(8)">
             <Button id="btn-progress-step" variant="primary">+10% Progress</Button>
             <Button id="btn-progress-reset" variant="secondary">Reset</Button>
@@ -416,11 +417,11 @@ pub fn route_indicators(state: &ShowcaseState) -> String {
         </HStack>
         <ProgressView id="indicator-progress" value="{val:.2}" max="1.0" aria-valuenow="{pct}" aria-valuemin="0" aria-valuemax="100" />
         <HStack style=".gap(16) .items_center()">
-          <Gauge value="{val:.2}" min="0" max="1" label="GPU Utilization" />
+          <Gauge id="indicator-gauge" value="{val:.2}" min="0" max="1" label="GPU Utilization" />
           <Spinner label="Syncing Wire Commit" />
-          <Badge>Healthy</Badge>
+          <Badge variant="success">Healthy</Badge>
           <Tooltip content="Announced politely to assistive technologies">
-            <Text role="status" aria-live="polite" class="muted">Live status: {pct}% compiled</Text>
+            <Text id="indicator-live-status" role="status" aria-live="polite" class="muted">Live status: {pct}% compiled (hover for tooltip)</Text>
           </Tooltip>
         </HStack>
       </Card>
@@ -461,9 +462,13 @@ pub fn route_layout() -> String {
       </Section>
 
       <Section title="ZStack Layered Overlay">
-        <ZStack style=".h(96) .rounded(10) .bg(#1e293b) .border_1() .border_color(#334155)">
-          <Div style=".p(12)"><Text class="muted">Base ZStack layer</Text></Div>
-          <Div style=".p(12)"><Badge>Top ZStack badge</Badge></Div>
+        <ZStack style=".h(104) .w_full() .rounded(10) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle))">
+          <Div style=".w_full() .h_full() .p(16) .justify_center()">
+            <Text class="muted">Base ZStack layer — cleanly separated from the floating top-right badge</Text>
+          </Div>
+          <Div style=".absolute() .top(10) .right(12)">
+            <Badge variant="accent">Top ZStack badge</Badge>
+          </Div>
         </ZStack>
       </Section>"#,
     )
@@ -484,7 +489,7 @@ pub fn route_collections(state: &ShowcaseState) -> String {
       </VStack>
 
       <TabView id="collections-tabs" selected="{tab}">
-        <Tab title="Table &amp; Disclosure">
+        <Tab value="0" title="Table &amp; Disclosure">
           <VStack style=".gap(12) .p(12)">
             <Table>
               <TableColumn title="Element" />
@@ -492,7 +497,7 @@ pub fn route_collections(state: &ShowcaseState) -> String {
               <TableColumn title="Status" />
               <TableRow><Text>UniformList</Text><Text>gpui::uniform_list</Text><Badge>Virtualized</Badge></TableRow>
               <TableRow><Text>Canvas</Text><Text>gpui::canvas</Text><Badge>Prepaint Bounds</Badge></TableRow>
-              <TableRow><Text>Svg</Text><Text>gpui::svg</Text><Badge>Bundled Assets</Badge></TableRow>
+              <TableRow><Text>Svg</Text><Text>gpui::img (resvg)</Text><Badge>Polychrome Assets</Badge></TableRow>
             </Table>
 
             <DisclosureGroup id="collections-disclosure" title="Architecture Notes (Click to toggle)" expanded="{expanded}">
@@ -500,8 +505,8 @@ pub fn route_collections(state: &ShowcaseState) -> String {
             </DisclosureGroup>
           </VStack>
         </Tab>
-        <Tab title="UniformList (24 items)">
-          <UniformList style=".h(220) .p(8)">
+        <Tab value="1" title="UniformList (24 items)">
+          <UniformList style=".h(240) .p(8)">
             <Text>Virtualized Row 01 · Metal GPU quad</Text>
             <Text>Virtualized Row 02 · Metal GPU quad</Text>
             <Text>Virtualized Row 03 · Metal GPU quad</Text>
@@ -514,6 +519,18 @@ pub fn route_collections(state: &ShowcaseState) -> String {
             <Text>Virtualized Row 10 · Metal GPU quad</Text>
             <Text>Virtualized Row 11 · Metal GPU quad</Text>
             <Text>Virtualized Row 12 · Metal GPU quad</Text>
+            <Text>Virtualized Row 13 · Metal GPU quad</Text>
+            <Text>Virtualized Row 14 · Metal GPU quad</Text>
+            <Text>Virtualized Row 15 · Metal GPU quad</Text>
+            <Text>Virtualized Row 16 · Metal GPU quad</Text>
+            <Text>Virtualized Row 17 · Metal GPU quad</Text>
+            <Text>Virtualized Row 18 · Metal GPU quad</Text>
+            <Text>Virtualized Row 19 · Metal GPU quad</Text>
+            <Text>Virtualized Row 20 · Metal GPU quad</Text>
+            <Text>Virtualized Row 21 · Metal GPU quad</Text>
+            <Text>Virtualized Row 22 · Metal GPU quad</Text>
+            <Text>Virtualized Row 23 · Metal GPU quad</Text>
+            <Text>Virtualized Row 24 · Metal GPU quad</Text>
           </UniformList>
         </Tab>
       </TabView>"#
@@ -535,16 +552,19 @@ pub fn route_graphics() -> String {
       <Card style=".p(16) .gap(14)">
         <Heading level="2">Vector Shape Primitives</Heading>
         <HStack style=".gap(16) .items_center()">
-          <Rectangle style=".w(72) .h(48) .fill(#ff5a1f) .stroke(#f8fafc)" />
-          <RoundedRectangle style=".w(72) .h(48) .rounded(12) .fill(#38bdf8) .stroke(#0ea5e9)" />
-          <Circle style=".w(56) .h(56) .fill(#10b981) .stroke(#34d399)" />
-          <Capsule style=".w(96) .h(40) .fill(#f59e0b) .stroke(#fbbf24)" />
+          <Rectangle style=".fill(#ff5a1f) .stroke(#f8fafc) .stroke_width(2) .w(72) .h(48)" />
+          <RoundedRectangle style=".fill(#38bdf8) .stroke(#0ea5e9) .stroke_width(2) .w(72) .h(48) .rounded(12)" />
+          <Circle style=".fill(#10b981) .stroke(#34d399) .stroke_width(3) .w(56) .h(56)" />
+          <Capsule style=".fill(#f59e0b) .stroke(#fbbf24) .stroke_width(2) .w(96) .h(40)" />
         </HStack>
       </Card>
 
       <Card style=".p(16) .gap(12)">
         <Heading level="2">Direct GPUI Canvas Surface</Heading>
-        <Canvas width="480" height="120" fill="#1e293b" stroke="#ff5a1f" />
+        <HStack style=".gap(14) .items_center()">
+          <Canvas width="360" height="140" kind="bars" stroke="#ff5a1f" strokeWidth="2.5" data="0.38,0.74,0.56,0.92,0.68,0.85" />
+          <Canvas width="220" height="140" kind="shapes" stroke="#ff5a1f" strokeWidth="3" />
+        </HStack>
       </Card>"##,
     )
 }
@@ -569,16 +589,17 @@ pub fn route_animations(state: &ShowcaseState, reduced_motion: bool) -> String {
         &format!(
             r#"      <VStack class="hero-card">
         <Heading level="1" class="hero-title">Motion &amp; Reduced-Motion Accessibility</Heading>
-        <Text class="muted">{rm_label}</Text>
+        <Text id="anim-rm-label" class="muted">{rm_label}</Text>
       </VStack>
 
       <Card style=".p(16) .gap(14)">
-        <HStack style=".gap(10)">
+        <HStack style=".gap(10) .items_center()">
           <Button id="btn-anim-toggle" variant="primary">Toggle Animated Card Size</Button>
           <Button id="btn-toggle-reduced-motion" variant="secondary">Toggle prefers-reduced-motion</Button>
+          <Spinner label="Active GPU Motion" />
         </HStack>
-        <Div id="anim-target" style="{box_style}">
-          <Text style=".text_color(#ffffff) .font_weight(bold)">{state_txt}</Text>
+        <Div id="anim-target" data-animate="true" style="{box_style}">
+          <Text id="anim-target-label" style=".text_color(#ffffff) .font_weight(bold)">{state_txt}</Text>
         </Div>
       </Card>"#,
             state_txt = if expanded { "Expanded GPU Surface (360×76)" } else { "Compact Surface (200×52)" },
@@ -599,22 +620,24 @@ pub fn route_media() -> String {
 
       <Grid columns="3" style=".gap(12)">
         <Card style=".p(16) .gap(10) .items_center()">
-          <Heading level="3">Bundled Fyre Brand SVG</Heading>
-          <Svg src="fyre-mark.svg" width="56" height="56" color="#ff5a1f" />
-          <Text class="muted">Rendered natively via gpui::svg()</Text>
+          <Heading level="3">Polychrome Fyre Brand SVG</Heading>
+          <Svg src="fyre-mark.svg" width="56" height="56" />
+          <Text class="muted">Full-color Faceted Glass Planes via gpui::img()</Text>
+        </Card>
+
+        <Card style=".p(16) .gap(10) .items_center()">
+          <Heading level="3">Bundled Raster Image</Heading>
+          <Image src="fyre-preview.png" width="128" height="80" alt="Fyre GPU gradient" style=".object_fit(cover)" />
+          <Text class="muted">GPU texture via FyreAssetSource + .object_fit(cover)</Text>
         </Card>
 
         <Card style=".p(16) .gap(10)">
-          <Heading level="3">AsyncImage (Success Slot)</Heading>
-          <AsyncImage src="https://example.invalid/preview.png" phase="success" alt="Preview asset">
+          <Heading level="3">AsyncImage Phases</Heading>
+          <AsyncImage src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAYAAAD+Bd/7AAAAxElEQVR42g3KLYsCQQCA4a2GKwZBDBc0aBAxuDAqiqiwYQ2Ke2EQPxBUUETDIeyI4S4IIqYLClMsgv3Clen3K+avvO6THyfZGCH6XeS8iQpd9CWLuaewv2/w7+AkKwuEL5FDH7Wpo7+KmJ8M9pGAv1gUSltEe4r8CFAzD70rY4557PUdnvEoFEJEbYXsDFGDLnrZxCgXe8rCLRWF3DfC/US25qieRI99zLqO3RfhlIlC+owoHJDVDcqbooMAM/Gw6zKEeV7FEGrI7EQzWAAAAABJRU5ErkJggg==" alt="Inline decoded PNG">
             <template name="phase.empty"><Spinner label="Loading…" /></template>
-            <template name="phase.success"><Badge>Loaded · Cached in Bounded LRU</Badge></template>
+            <template name="phase.success"><Badge variant="success">Loaded · Real Pixels Decoded</Badge></template>
             <template name="phase.failure"><Text>Fallback slot</Text></template>
           </AsyncImage>
-        </Card>
-
-        <Card style=".p(16) .gap(10)">
-          <Heading level="3">AsyncImage (Empty / Failure)</Heading>
           <AsyncImage src="" phase="failure" alt="Missing asset">
             <template name="phase.empty"><Spinner label="Pending" /></template>
             <template name="phase.failure"><Badge>phase.failure slot active</Badge></template>

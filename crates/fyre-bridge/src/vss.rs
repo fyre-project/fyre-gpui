@@ -61,6 +61,27 @@ impl Default for FyreDialectCapabilities {
     }
 }
 
+/// Canonical built-in GPUI modifier names (single source of truth shared between
+/// `fyre-bridge` capabilities and `fyre-gpui`'s `ModifierParser`).
+pub const GPUI_BUILTIN_MODIFIERS: &[&str] = &[
+    "flex", "flex_col", "flex_row", "flex_col_reverse", "flex_row_reverse", "flex_1",
+    "flex_auto", "flex_none", "flex_grow", "flex_shrink", "flex_shrink_0", "flex_wrap",
+    "flex_nowrap", "grid", "grid_cols", "gap", "gap_x", "gap_y", "p", "px", "py", "pt", "pb",
+    "pl", "pr", "padding", "m", "mx", "my", "mt", "mb", "ml", "mr", "margin", "w", "w_full",
+    "h", "h_full", "size", "size_full", "min_w", "max_w", "min_h", "max_h", "bg", "background",
+    "text_color", "text_size", "font_weight", "font_family", "italic", "underline",
+    "line_through", "truncate", "text_center", "text_left", "text_right", "line_height",
+    "rounded", "rounded_sm", "rounded_md", "rounded_lg", "rounded_xl", "rounded_full",
+    "border", "border_1", "border_2", "border_4", "border_t_1", "border_b_1", "border_l_1",
+    "border_r_1", "border_color", "border_dashed", "shadow_sm", "shadow_md", "shadow_lg",
+    "shadow_xl", "opacity", "items_start", "items_center", "items_end", "items_baseline",
+    "justify_start", "justify_center", "justify_end", "justify_between", "justify_around",
+    "overflow_hidden", "overflow_scroll", "overflow_y_scroll", "overflow_x_scroll",
+    "cursor_pointer", "cursor_default", "relative", "absolute", "inset_0", "top", "left",
+    "right", "bottom", "hover", "on_click", "sheet", "fullScreenCover", "searchable",
+    "overlay", "fill", "stroke", "stroke_width", "object_fit",
+];
+
 impl FyreDialectCapabilities {
     #[must_use]
     pub fn empty(dialect: impl Into<String>) -> Self {
@@ -88,23 +109,6 @@ impl FyreDialectCapabilities {
             "Circle", "Capsule", "Image", "AsyncImage", "Svg", "FontFace",
             "ContentUnavailableView",
         ];
-        const MODIFIERS: &[&str] = &[
-            "flex", "flex_col", "flex_row", "flex_1", "flex_auto", "flex_none", "flex_grow",
-            "flex_shrink", "flex_shrink_0", "flex_wrap", "grid", "grid_cols", "gap", "gap_x",
-            "gap_y", "p", "px", "py", "pt", "pb", "pl", "pr", "padding", "m", "mx", "my", "mt",
-            "mb", "ml", "mr", "margin", "w", "w_full", "h", "h_full", "size", "size_full",
-            "min_w", "max_w", "min_h", "max_h", "bg", "background", "text_color", "text_size",
-            "font_weight", "font_family", "italic", "underline", "line_through", "truncate",
-            "text_center", "text_left", "text_right", "line_height", "rounded", "rounded_sm",
-            "rounded_md", "rounded_lg", "rounded_xl", "rounded_full", "border", "border_1",
-            "border_2", "border_4", "border_t_1", "border_b_1", "border_l_1", "border_r_1",
-            "border_color", "border_dashed", "shadow_sm", "shadow_md", "shadow_lg", "shadow_xl",
-            "opacity", "items_start", "items_center", "items_end", "justify_start",
-            "justify_center", "justify_end", "justify_between", "justify_around", "overflow_hidden",
-            "overflow_scroll", "overflow_y_scroll", "overflow_x_scroll", "cursor_pointer",
-            "cursor_default", "relative", "absolute", "inset_0", "top", "left", "right", "bottom",
-            "hover", "active", "focus", "on_click", "fill", "stroke", "object_fit", "aspect_square",
-        ];
         const FEATURES: &[&str] = &[
             "gpui", "metal", "vulkan", "dx12", "gpu", "flexbox", "grid", "svg", "canvas",
             "uniform-list", "shadows", "rounded", "pointer", "web-fonts",
@@ -112,7 +116,7 @@ impl FyreDialectCapabilities {
         Self {
             dialect: FYRE_DIALECT.to_owned(),
             supported_elements: ELEMENTS.iter().copied().map(str::to_owned).collect(),
-            supported_modifiers: MODIFIERS.iter().copied().map(str::to_owned).collect(),
+            supported_modifiers: GPUI_BUILTIN_MODIFIERS.iter().copied().map(str::to_owned).collect(),
             supported_features: FEATURES.iter().copied().map(str::to_owned).collect(),
             signature_probe: None,
             supports_cache: Arc::new(RwLock::new(HashMap::new())),

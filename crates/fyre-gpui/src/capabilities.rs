@@ -21,21 +21,87 @@ pub const CAP_FILE_PICKER: &str = "fyre.filePicker";
 /// Canonical capability ID for desktop share / URL dispatch.
 pub const CAP_SHARE: &str = "fyre.share";
 
+/// Queued native GPUI `App` side-effect produced by a Layer-2 capability invocation.
+/// Flushed safely on the GPUI main thread (`FyreCapabilityRegistry::flush_gpui_actions`)
+/// without risking re-entrant `AppCell` borrows.
+pub enum GpuiCapabilityAction {
+    WriteClipboard(String),
+    OpenUrl(String),
+    PromptForPaths {
+        multiple: bool,
+        target: Arc<InjectableFilePickerBackend>,
+    },
+}
+
 /// Registry of active [`FyreCapabilityProvider`] instances wired to `crane_mock_host_set_capability_hook`.
 #[derive(Default)]
 pub struct FyreCapabilityRegistry {
     providers: BTreeMap<String, Arc<dyn FyreCapabilityProvider>>,
+    pending_actions: Arc<Mutex<Vec<GpuiCapabilityAction>>>,
+    clipboard_backend: Option<Arc<InMemoryClipboardBackend>>,
 }
 
 impl FyreCapabilityRegistry {
     /// Creates a registry pre-populated with Layer-2 built-in privacy-safe GPUI desktop capabilities.
     #[must_use]
     pub fn with_gpui_builtins() -> Self {
-        let mut reg = Self::default();
-        reg.register(Arc::new(GpuiClipboardCapability::default()));
-        reg.register(Arc::new(GpuiFilePickerCapability::default()));
-        reg.register(Arc::new(GpuiShareCapability::default()));
+        let pending_actions = Arc::new(Mutex::new(Vec::new()));
+        let clipboard = Arc::new(InMemoryClipboardBackend::with_action_queue(Arc::clone(
+            &pending_actions,
+        )));
+        let file_picker = Arc::new(InjectableFilePickerBackend::with_action_queue(Arc::clone(
+            &pending_actions,
+        )));
+        let share =
+            Arc::new(RecordingShareBackend::with_action_queue(Arc::clone(&pending_actions)));
+
+        let mut reg = Self {
+            providers: BTreeMap::new(),
+            pending_actions,
+            clipboard_backend: Some(Arc::clone(&clipboard)),
+        };
+        reg.register(Arc::new(GpuiClipboardCapability::new(clipboard)));
+        reg.register(Arc::new(GpuiFilePickerCapability::new(file_picker)));
+        reg.register(Arc::new(GpuiShareCapability::new(share)));
         reg
+    }
+
+    /// Synchronizes the OS clipboard into the built-in clipboard backend and flushes all queued
+    /// GPUI `App` side-effects (`write_to_clipboard`, `open_url`, `prompt_for_paths`).
+    pub fn flush_gpui_actions(&self, cx: &mut App) {
+        let actions: Vec<GpuiCapabilityAction> = {
+            let mut guard = self
+                .pending_actions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for action in actions {
+            match action {
+                GpuiCapabilityAction::WriteClipboard(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                GpuiCapabilityAction::OpenUrl(url) => {
+                    let _ = RecordingShareBackend::open_url_in_gpui(&url, cx);
+                }
+                GpuiCapabilityAction::PromptForPaths { multiple, target } => {
+                    let fut = InjectableFilePickerBackend::prompt_gpui_paths(multiple, cx);
+                    cx.spawn(async move |_cx| {
+                        if let Some(paths) = fut.await {
+                            target.set_paths(paths);
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    /// Pulls the latest OS clipboard text from GPUI into the built-in clipboard capability backend.
+    pub fn sync_clipboard_from_gpui(&self, cx: &App) {
+        if let Some(ref cb) = self.clipboard_backend {
+            let _ = cb.sync_from_gpui_local_only(cx);
+        }
     }
 
     pub fn register(&mut self, provider: Arc<dyn FyreCapabilityProvider>) {
@@ -81,28 +147,46 @@ pub trait ClipboardBackend: Send + Sync {
 }
 
 /// Thread-safe in-memory clipboard backend synchronized with GPUI's `cx.write_to_clipboard` / `read_from_clipboard`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InMemoryClipboardBackend {
     text: Mutex<Option<String>>,
+    pending_actions: Option<Arc<Mutex<Vec<GpuiCapabilityAction>>>>,
+}
+
+impl std::fmt::Debug for InMemoryClipboardBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryClipboardBackend").field("text", &self.text).finish()
+    }
 }
 
 impl InMemoryClipboardBackend {
     #[must_use]
     pub fn new(initial: Option<String>) -> Self {
-        Self { text: Mutex::new(initial) }
+        Self { text: Mutex::new(initial), pending_actions: None }
+    }
+
+    #[must_use]
+    fn with_action_queue(queue: Arc<Mutex<Vec<GpuiCapabilityAction>>>) -> Self {
+        Self { text: Mutex::new(None), pending_actions: Some(queue) }
     }
 
     /// Writes `text` both to this backend and to GPUI's native OS clipboard (`cx.write_to_clipboard`).
     pub fn write_with_gpui(&self, text: &str, cx: &mut App) {
-        let _ = self.write_string(text);
+        let mut guard = self.text.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(text.to_owned());
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     }
 
     /// Synchronizes from GPUI's native OS clipboard (`cx.read_from_clipboard`) into this backend.
     pub fn sync_from_gpui(&self, cx: &App) -> Option<String> {
+        self.sync_from_gpui_local_only(cx)
+    }
+
+    fn sync_from_gpui_local_only(&self, cx: &App) -> Option<String> {
         let value = cx.read_from_clipboard().and_then(|item| item.text());
         if let Some(ref text) = value {
-            let _ = self.write_string(text);
+            let mut guard = self.text.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(text.clone());
         }
         value
     }
@@ -110,15 +194,17 @@ impl InMemoryClipboardBackend {
 
 impl ClipboardBackend for InMemoryClipboardBackend {
     fn read_string(&self) -> Result<Option<String>, String> {
-        self.text
-            .lock()
-            .map(|g| g.clone())
-            .map_err(|_| "clipboard mutex poisoned".to_owned())
+        let g = self.text.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(g.clone())
     }
 
     fn write_string(&self, text: &str) -> Result<(), String> {
-        let mut g = self.text.lock().map_err(|_| "clipboard mutex poisoned".to_owned())?;
+        let mut g = self.text.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = Some(text.to_owned());
+        if let Some(ref queue) = self.pending_actions {
+            let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push(GpuiCapabilityAction::WriteClipboard(text.to_owned()));
+        }
         Ok(())
     }
 }
@@ -191,21 +277,35 @@ pub trait FilePickerBackend: Send + Sync {
 }
 
 /// Deterministic injectable file-picker backend (can be fed results from `cx.prompt_for_paths`).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InjectableFilePickerBackend {
     queued_paths: Mutex<Vec<PathBuf>>,
+    pending_actions: Option<Arc<Mutex<Vec<GpuiCapabilityAction>>>>,
+}
+
+impl std::fmt::Debug for InjectableFilePickerBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InjectableFilePickerBackend")
+            .field("queued_paths", &self.queued_paths)
+            .finish()
+    }
 }
 
 impl InjectableFilePickerBackend {
     #[must_use]
     pub fn new(paths: Vec<PathBuf>) -> Self {
-        Self { queued_paths: Mutex::new(paths) }
+        Self { queued_paths: Mutex::new(paths), pending_actions: None }
+    }
+
+    #[must_use]
+    fn with_action_queue(queue: Arc<Mutex<Vec<GpuiCapabilityAction>>>) -> Self {
+        Self { queued_paths: Mutex::new(Vec::new()), pending_actions: Some(queue) }
     }
 
     pub fn set_paths(&self, paths: Vec<PathBuf>) {
-        if let Ok(mut guard) = self.queued_paths.lock() {
-            *guard = paths;
-        }
+        let mut guard =
+            self.queued_paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = paths;
     }
 
     /// Triggers GPUI's native OS open-file dialog (`cx.prompt_for_paths`) for interactive desktop use.
@@ -228,8 +328,15 @@ impl FilePickerBackend for InjectableFilePickerBackend {
         let paths = self
             .queued_paths
             .lock()
-            .map_err(|_| "file picker mutex poisoned".to_owned())?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        if paths.is_empty()
+            && let Some(ref queue) = self.pending_actions
+        {
+            let target = Arc::new(Self::default());
+            let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push(GpuiCapabilityAction::PromptForPaths { multiple, target });
+        }
         if multiple { Ok(paths) } else { Ok(paths.into_iter().take(1).collect()) }
     }
 }
@@ -301,16 +408,28 @@ pub trait ShareBackend: Send + Sync {
     fn share(&self, payload: &SharePayload) -> Result<(), String>;
 }
 
-/// Recording desktop share backend (with optional GPUI `cx.open_url` helper).
-#[derive(Debug, Default)]
+/// Recording desktop share backend (with automatic GPUI `cx.open_url` dispatch).
+#[derive(Default)]
 pub struct RecordingShareBackend {
     shared: Mutex<Vec<SharePayload>>,
+    pending_actions: Option<Arc<Mutex<Vec<GpuiCapabilityAction>>>>,
+}
+
+impl std::fmt::Debug for RecordingShareBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingShareBackend").field("shared", &self.shared).finish()
+    }
 }
 
 impl RecordingShareBackend {
     #[must_use]
+    fn with_action_queue(queue: Arc<Mutex<Vec<GpuiCapabilityAction>>>) -> Self {
+        Self { shared: Mutex::new(Vec::new()), pending_actions: Some(queue) }
+    }
+
+    #[must_use]
     pub fn shared_items(&self) -> Vec<SharePayload> {
-        self.shared.lock().map(|g| g.clone()).unwrap_or_default()
+        self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Opens a validated `http`/`https` share URL via GPUI's native `cx.open_url`.
@@ -327,8 +446,14 @@ impl RecordingShareBackend {
 
 impl ShareBackend for RecordingShareBackend {
     fn share(&self, payload: &SharePayload) -> Result<(), String> {
-        let mut guard = self.shared.lock().map_err(|_| "share mutex poisoned".to_owned())?;
+        let mut guard = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(payload.clone());
+        if let Some(ref url) = payload.url
+            && let Some(ref queue) = self.pending_actions
+        {
+            let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push(GpuiCapabilityAction::OpenUrl(url.clone()));
+        }
         Ok(())
     }
 }

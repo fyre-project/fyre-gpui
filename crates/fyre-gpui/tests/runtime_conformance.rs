@@ -440,8 +440,18 @@ fn adversarial_modifier_dos_budgets_vss11_and_safe_attributes_fuzz() {
     let aria = WaiAriaMetadata::from_attributes(&aria_attrs, None);
     assert_eq!(aria.role.as_deref(), Some("slider"));
     assert_eq!(aria.label.as_deref(), Some("Volume"));
+    assert_eq!(aria.labelled_by.as_deref(), Some("vol-lbl"));
+    assert_eq!(aria.described_by.as_deref(), Some("vol-desc"));
     assert_eq!(aria.value_now, Some(75.0));
     assert_eq!(aria.value_text.as_deref(), Some("75 percent"));
+
+    // Verify modifier lists between `fyre-bridge` and `fyre-gpui` are unified with 0 ghost modifiers.
+    let gpui_mods = fyre_gpui::builtin_modifier_names();
+    for ghost in ["active", "focus", "aspect_square"] {
+        assert!(!gpui_mods.iter().any(|m| m == ghost), "ghost modifier '{ghost}' must not exist");
+        assert!(!fyre_bridge::GPUI_BUILTIN_MODIFIERS.contains(&ghost));
+    }
+    assert_eq!(gpui_mods.len(), fyre_bridge::GPUI_BUILTIN_MODIFIERS.len());
 }
 
 #[test]
@@ -663,6 +673,126 @@ fn headless_gpui_window_renders_tree_isolates_panics_and_populates_live_geometry
     });
     assert!(has_positive_rect, "expected real non-zero GPUI layout bounds in GeometrySnapshot");
 
+    // Verify interactive `<Button>` itself has real non-zero geometry bounds!
+    let ok_btn_id = session.store.find_by_attr_id("ok-btn").expect("ok-btn exists");
+    let ok_rect = session
+        .geometry
+        .layout_box(ok_btn_id)
+        .expect("interactive <Button> must populate GeometrySnapshot");
+    assert!(
+        ok_rect.width > 0.0 && ok_rect.height > 0.0,
+        "interactive <Button> must have positive width & height, got {ok_rect:?}"
+    );
+
     // Verify FyreControlState usage compiles cleanly.
     let _ = FyreControlState::text("ok");
+}
+
+#[test]
+fn set_text_on_element_updates_text_child_and_store_text_content() {
+    let mut text_child = make_leaf(2, "", "0");
+    text_child.kind = FyreNodeKind::Text;
+    let mut el = make_leaf(1, "Text", "");
+    el.children.push(text_child);
+
+    let mut store = FyreNodeStore::new();
+    assert!(
+        store
+            .apply_commit(
+                &RenderCommit {
+                    tab_id: fyre_bridge::FyreTabId(1),
+                    revision: 1,
+                    timestamp_ns: 0,
+                    ops: vec![RenderOp::ReplaceRoot { root: el }],
+                    style_table: Vec::new(),
+                    diagnostics: Vec::new(),
+                },
+                None,
+            )
+            .applied
+    );
+    assert_eq!(store.text_content(FyreNodeId(1)), "0");
+
+    // `RenderOp::SetText` targeting the parent Element ID MUST update its Text child and `text_content()`!
+    assert!(
+        store
+            .apply_commit(
+                &RenderCommit {
+                    tab_id: fyre_bridge::FyreTabId(1),
+                    revision: 2,
+                    timestamp_ns: 0,
+                    ops: vec![RenderOp::SetText { node_id: FyreNodeId(1), text: "42".to_owned() }],
+                    style_table: Vec::new(),
+                    diagnostics: Vec::new(),
+                },
+                None,
+            )
+            .applied
+    );
+    assert_eq!(store.text_content(FyreNodeId(1)), "42");
+    assert_eq!(store.get(FyreNodeId(2)).unwrap().text, "42");
+}
+
+#[gpui::test]
+fn interactive_controls_geometry_and_wired_modifiers(cx: &mut gpui::TestAppContext) {
+    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+    host.register_static_route(
+        "/controls-geo",
+        r##"<!doctype gpui+vml>
+        <html>
+          <body>
+            <ScrollView id="sv" style=".p(16) .gap(10)">
+              <Button id="btn-live" variant="primary">Live Button</Button>
+              <TextField id="tf-live" value="hello" placeholder="Type" />
+              <Slider id="sl-live" value="0.5" min="0" max="1" step="0.05" />
+              <Circle id="circ-live" style=".fill(#10b981) .stroke(#34d399) .stroke_width(3) .w(48) .h(48)" />
+              <Div id="abs-box" style=".relative() .w(200) .h(80)">
+                <Div id="abs-child" style=".absolute() .top(12) .left(24) .w(60) .h(24)">
+                  <Text>Pinned</Text>
+                </Div>
+              </Div>
+              <Div id="ov-box" style=".overlay(:badge) .w(120) .h(40)">
+                <Text>Base</Text>
+                <template name="badge"><Badge>Over</Badge></template>
+              </Div>
+            </ScrollView>
+          </body>
+        </html>"##,
+    );
+
+    let mut engine = FyreEngine::new(host);
+    let _ = engine.start();
+    let tab = engine.open_tab(Some("/controls-geo"));
+    let engine_arc = Arc::new(Mutex::new(engine));
+    let eng_for_view = Arc::clone(&engine_arc);
+
+    let (_view, vcx) = cx.add_window_view(move |window, cx| {
+        FyreRootView::new_with_window(eng_for_view, tab, window, cx)
+    });
+    vcx.run_until_parked();
+
+    let guard = engine_arc.lock().unwrap();
+    let session = guard.session(tab).unwrap();
+    for dom_id in ["btn-live", "tf-live", "sl-live", "circ-live", "abs-child"] {
+        let nid = session.store.find_by_attr_id(dom_id).expect(dom_id);
+        let rect = session
+            .geometry
+            .layout_box(nid)
+            .unwrap_or_else(|| panic!("missing GeometrySnapshot rect for #{dom_id}"));
+        assert!(
+            rect.width > 0.0 && rect.height > 0.0,
+            "#{dom_id} must have positive geometry bounds, got {rect:?}"
+        );
+    }
+
+    // Verify `attach_geometry_probe_to` did NOT clobber `.absolute()` on `#abs-child`!
+    let box_id = session.store.find_by_attr_id("abs-box").unwrap();
+    let child_id = session.store.find_by_attr_id("abs-child").unwrap();
+    let box_rect = session.geometry.layout_box(box_id).unwrap();
+    let child_rect = session.geometry.layout_box(child_id).unwrap();
+    assert!(
+        (child_rect.x - (box_rect.x + 24.0)).abs() < 2.0
+            && (child_rect.y - (box_rect.y + 12.0)).abs() < 2.0,
+        "expected #abs-child at (+24, +12) from #abs-box, got box={box_rect:?}, child={child_rect:?}"
+    );
 }

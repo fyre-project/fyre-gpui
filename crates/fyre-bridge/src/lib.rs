@@ -77,9 +77,9 @@ pub use vml_parser::{
     VmlInlineStyleSheet, VmlMetaTag, VmlParseError, VmlStylesheetLink,
 };
 pub use vss::{
-    FyreDialectCapabilities, LocalVssEngine, LocalVssParser, MAX_IMPORT_DEPTH, MAX_NESTING_DEPTH,
-    MAX_STYLESHEET_BYTES, MAX_VAR_EXPANDED_BYTES, MAX_VAR_EXPANSION_DEPTH,
-    VssCompiledStylesheetSet, VssCustomProperty, VssInlineStyle, VssInternedDiff,
-    VssLoadedStylesheet, VssParsedStylesheet, VssResolutionResult, VssRuleStatement,
-    VssStylesheetSource,
+    FyreDialectCapabilities, GPUI_BUILTIN_MODIFIERS, LocalVssEngine, LocalVssParser,
+    MAX_IMPORT_DEPTH, MAX_NESTING_DEPTH, MAX_STYLESHEET_BYTES, MAX_VAR_EXPANDED_BYTES,
+    MAX_VAR_EXPANSION_DEPTH, VssCompiledStylesheetSet, VssCustomProperty, VssInlineStyle,
+    VssInternedDiff, VssLoadedStylesheet, VssParsedStylesheet, VssResolutionResult,
+    VssRuleStatement, VssStylesheetSource,
 };

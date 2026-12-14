@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use fyre_bridge::{FyreDiagnostic, FyreNodeId, diag_codes};
+use fyre_bridge::{FyreDiagnostic, FyreNodeId, GPUI_BUILTIN_MODIFIERS, diag_codes};
 use gpui::{
-    DefiniteLength, Div, FontWeight, Hsla, InteractiveElement, Length, Overflow, Rgba,
+    DefiniteLength, Div, FontWeight, Hsla, InteractiveElement, Length, ObjectFit, Overflow, Rgba,
     SharedString, Styled, px, relative, rems,
 };
 
@@ -163,6 +163,43 @@ pub enum ObjectFitVal {
     Fill,
     ScaleDown,
     None,
+}
+
+impl ObjectFitVal {
+    #[must_use]
+    pub const fn to_gpui(self) -> ObjectFit {
+        match self {
+            Self::Contain => ObjectFit::Contain,
+            Self::Cover => ObjectFit::Cover,
+            Self::Fill => ObjectFit::Fill,
+            Self::ScaleDown => ObjectFit::ScaleDown,
+            Self::None => ObjectFit::None,
+        }
+    }
+}
+
+/// Maps generic CSS font families (such as `"monospace"`) to concrete native platform families
+/// recognized by macOS CoreText, Windows DirectWrite, and Linux FontConfig.
+#[must_use]
+pub fn resolve_platform_font_family(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "monospace" | "ui-monospace" | "mono" => {
+            #[cfg(target_os = "macos")]
+            {
+                "Menlo".to_owned()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "Consolas".to_owned()
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                "DejaVu Sans Mono".to_owned()
+            }
+        }
+        "sans-serif" | "system-ui" | "ui-sans-serif" => ".SystemUIFont".to_owned(),
+        _ => name.trim().to_owned(),
+    }
 }
 
 /// Concrete GPUI style properties resolved from VSS statements + inline `style="..."`.
@@ -391,7 +428,7 @@ impl GpuiResolvedStyle {
             el = el.font_weight(fw);
         }
         if let Some(ref ff) = self.font_family {
-            el = el.font_family(SharedString::from(ff.clone()));
+            el = el.font_family(SharedString::from(resolve_platform_font_family(ff)));
         }
         if self.italic {
             el = el.italic();
@@ -894,53 +931,15 @@ pub fn supports_probe_statement(
     true
 }
 
-/// Returns the canonical sorted list of all built-in GPUI modifier names for `DialectManifest`.
+/// Returns the canonical list of all built-in GPUI modifier names for `DialectManifest`.
 #[must_use]
 pub fn builtin_modifier_names() -> Vec<String> {
-    const NAMES: &[&str] = &[
-        "flex", "flex_col", "flex_row", "flex_col_reverse", "flex_row_reverse", "flex_1",
-        "flex_auto", "flex_none", "flex_grow", "flex_shrink", "flex_shrink_0", "flex_wrap",
-        "flex_nowrap", "grid", "grid_cols", "gap", "gap_x", "gap_y", "p", "px", "py", "pt", "pb",
-        "pl", "pr", "padding", "m", "mx", "my", "mt", "mb", "ml", "mr", "margin", "w", "w_full",
-        "h", "h_full", "size", "size_full", "min_w", "max_w", "min_h", "max_h", "bg", "background",
-        "text_color", "text_size", "font_weight", "font_family", "italic", "underline",
-        "line_through", "truncate", "text_center", "text_left", "text_right", "line_height",
-        "rounded", "rounded_sm", "rounded_md", "rounded_lg", "rounded_xl", "rounded_full",
-        "border", "border_1", "border_2", "border_4", "border_t_1", "border_b_1", "border_l_1",
-        "border_r_1", "border_color", "border_dashed", "shadow_sm", "shadow_md", "shadow_lg",
-        "shadow_xl", "opacity", "items_start", "items_center", "items_end", "items_baseline",
-        "justify_start", "justify_center", "justify_end", "justify_between", "justify_around",
-        "overflow_hidden", "overflow_scroll", "overflow_y_scroll", "overflow_x_scroll",
-        "cursor_pointer", "cursor_default", "relative", "absolute", "inset_0", "top", "left",
-        "right", "bottom", "hover", "on_click", "sheet", "fullScreenCover", "searchable",
-        "overlay", "fill", "stroke", "stroke_width", "object_fit",
-    ];
-    NAMES.iter().copied().map(str::to_owned).collect()
+    GPUI_BUILTIN_MODIFIERS.iter().copied().map(str::to_owned).collect()
 }
 
 #[must_use]
 pub fn is_builtin_modifier_name(name: &str) -> bool {
-    matches!(
-        name,
-        "flex" | "flex_col" | "flex_row" | "flex_col_reverse" | "flex_row_reverse" | "flex_1"
-            | "flex_auto" | "flex_none" | "flex_grow" | "flex_shrink" | "flex_shrink_0"
-            | "flex_wrap" | "flex_nowrap" | "grid" | "grid_cols" | "gap" | "gap_x" | "gap_y"
-            | "p" | "px" | "py" | "pt" | "pb" | "pl" | "pr" | "padding" | "m" | "mx" | "my"
-            | "mt" | "mb" | "ml" | "mr" | "margin" | "w" | "w_full" | "h" | "h_full" | "size"
-            | "size_full" | "min_w" | "max_w" | "min_h" | "max_h" | "bg" | "background"
-            | "text_color" | "text_size" | "font_weight" | "font_family" | "italic" | "underline"
-            | "line_through" | "truncate" | "text_center" | "text_left" | "text_right"
-            | "line_height" | "rounded" | "rounded_sm" | "rounded_md" | "rounded_lg"
-            | "rounded_xl" | "rounded_full" | "border" | "border_1" | "border_2" | "border_4"
-            | "border_t_1" | "border_b_1" | "border_l_1" | "border_r_1" | "border_color"
-            | "border_dashed" | "shadow_sm" | "shadow_md" | "shadow_lg" | "shadow_xl" | "opacity"
-            | "items_start" | "items_center" | "items_end" | "items_baseline" | "justify_start"
-            | "justify_center" | "justify_end" | "justify_between" | "justify_around"
-            | "overflow_hidden" | "overflow_scroll" | "overflow_y_scroll" | "overflow_x_scroll"
-            | "cursor_pointer" | "cursor_default" | "relative" | "absolute" | "inset_0" | "top"
-            | "left" | "right" | "bottom" | "hover" | "on_click" | "sheet" | "fullScreenCover"
-            | "searchable" | "overlay" | "fill" | "stroke" | "stroke_width" | "object_fit"
-    )
+    GPUI_BUILTIN_MODIFIERS.contains(&name)
 }
 
 fn push_diag(diags: &mut Vec<FyreDiagnostic>, diag: FyreDiagnostic) {

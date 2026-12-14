@@ -24,12 +24,15 @@ use crate::vss_fixtures::{GPUI_VSS, TOKENS_VSS};
 
 /// Embedded official Fyre brand SVG mark (`fyre-brand/svg/fyre-mark.svg`).
 pub const FYRE_MARK_SVG_BYTES: &[u8] = include_bytes!("../assets/fyre-mark.svg");
+/// Embedded raster PNG preview asset for `/media`.
+pub const FYRE_PREVIEW_PNG_BYTES: &[u8] = include_bytes!("../assets/fyre-preview.png");
 
-/// Creates a [`FyreAssetSource`] preloaded with the bundled Fyre brand mark SVG.
+/// Creates a [`FyreAssetSource`] preloaded with bundled Fyre showcase assets.
 #[must_use]
 pub fn showcase_asset_source() -> FyreAssetSource {
     let source = FyreAssetSource::new();
     source.register_static("fyre-mark.svg", FYRE_MARK_SVG_BYTES);
+    source.register_static("fyre-preview.png", FYRE_PREVIEW_PNG_BYTES);
     source
 }
 
@@ -189,8 +192,71 @@ impl ShowcaseController {
     }
 
     pub fn reload(&mut self) {
-        let path = self.current_path.clone();
-        self.engine.navigate(self.tab_id, &path);
+        self.engine.reload(self.tab_id);
+        self.sync_current_path();
+    }
+
+    /// Synchronizes `self.current_path` from the live tab's navigation stack.
+    pub fn sync_current_path(&mut self) {
+        if let Some(url) = self.session().and_then(|s| s.navigation.current_url()) {
+            self.current_path = url.to_owned();
+        }
+    }
+
+    /// Dismisses an active Sheet or FullScreenCover modal and syncs `current_path`.
+    pub fn dismiss_modal(&mut self) -> bool {
+        let dismissed = self.engine.dismiss_modal(self.tab_id);
+        self.sync_current_path();
+        dismissed
+    }
+
+    /// Returns a human-readable window title for the active route.
+    #[must_use]
+    pub fn window_title(&self) -> String {
+        if let Some(title) = self.session().and_then(|s| s.navigation.current_title())
+            && !title.trim().is_empty()
+        {
+            return format!("Fyre GPUI Showcase — {title}");
+        }
+        if let Some(route) = find_route(&self.current_path) {
+            format!("Fyre GPUI Showcase — {}", route.title)
+        } else {
+            format!("Fyre GPUI Showcase — {}", self.current_path)
+        }
+    }
+
+    /// Pushes live GPUI window viewport dimensions and display scale factor into `FyreEngine`.
+    pub fn sync_window_viewport(&mut self, width: f64, height: f64, scale: f64) {
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let refresh = self.engine.host().client_profile().refresh_rate;
+        self.engine.set_viewport(
+            self.tab_id,
+            fyre_bridge::FyreViewportMetrics {
+                width,
+                height,
+                scale_factor: scale,
+                refresh_rate_hz: f64::from(refresh),
+            },
+        );
+        let mut profile = self.engine.host().client_profile().clone();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (nw, nh) = (width.round() as u32, height.round() as u32);
+        if profile.width != nw || profile.height != nh || (profile.scale - scale).abs() > 0.01 {
+            profile.width = nw;
+            profile.height = nh;
+            profile.scale = scale;
+            self.engine.set_client_profile(profile);
+        }
+    }
+
+    /// Synchronizes OS dark/light appearance changes into `FyreEngine` without polluting history.
+    pub fn sync_window_appearance(&mut self, scheme: FyreColorScheme) {
+        if self.engine.host().client_profile().color_scheme != scheme {
+            self.engine.set_color_scheme(scheme);
+            self.engine.reload(self.tab_id);
+        }
     }
 
     /// Switches the active desktop GPU / OS profile preset (`metal`, `vulkan`, `dx12`).
@@ -203,8 +269,7 @@ impl ShowcaseController {
         };
         profile.color_scheme = current_scheme;
         self.engine.set_client_profile(profile);
-        let path = self.current_path.clone();
-        self.engine.navigate(self.tab_id, &path);
+        self.engine.reload(self.tab_id);
     }
 
     /// Toggles dark / light color scheme live across `Accept`, VSS `@media`, and GPUI palette.
@@ -214,8 +279,7 @@ impl ShowcaseController {
             FyreColorScheme::Light => FyreColorScheme::Dark,
         };
         self.engine.set_color_scheme(next);
-        let path = self.current_path.clone();
-        self.engine.navigate(self.tab_id, &path);
+        self.engine.reload(self.tab_id);
     }
 
     /// Handles a user DOM input event dispatched from GPUI, driving interactive showcase state
@@ -278,7 +342,7 @@ impl ShowcaseController {
                 if let Ok(mut st) = self.state.lock() {
                     st.last_action.clone_from(&msg);
                 }
-                if let Some(status_nid) = self.find_node_by_dom_id("button-last-action") {
+                if let Some(status_nid) = self.find_text_target_node("button-last-action") {
                     self.emit_incremental_ops(vec![RenderOp::SetText {
                         node_id: status_nid,
                         text: msg,
@@ -286,8 +350,15 @@ impl ShowcaseController {
                 }
             }
 
-            // ---- Route 6: /forms ----
-            (FyreInputEvent::EditControl { state: ctrl, .. }, id) => {
+            // ---- Route 6 & 9: /forms and /collections (incremental updates — NEVER reload!) ----
+            (FyreInputEvent::EditControl { node_id, state: ctrl }, id) => {
+                let mut ops: Vec<RenderOp> = vec![RenderOp::SetControlState {
+                    node_id: *node_id,
+                    state: ctrl.clone(),
+                }];
+                let mut radio_selected: Option<&'static str> = None;
+                let mut new_blur_pct: Option<i64> = None;
+
                 if let Ok(mut st) = self.state.lock() {
                     match (id, ctrl) {
                         ("form-name", FyreControlState::Text { value: t, .. }) => {
@@ -310,12 +381,15 @@ impl ShowcaseController {
                         }
                         ("form-radio-high", FyreControlState::Checked(true)) => {
                             st.radio_quality = "high".to_owned();
+                            radio_selected = Some("high");
                         }
                         ("form-radio-ultra", FyreControlState::Checked(true)) => {
                             st.radio_quality = "ultra".to_owned();
+                            radio_selected = Some("ultra");
                         }
                         ("form-slider", FyreControlState::Numeric { value: v, .. }) => {
                             st.slider_blur = v.clamp(0.0, 1.0);
+                            new_blur_pct = Some((st.slider_blur * 100.0).round() as i64);
                         }
                         ("form-stepper", FyreControlState::Numeric { value: v, .. }) => {
                             #[allow(clippy::cast_possible_truncation)]
@@ -329,8 +403,23 @@ impl ShowcaseController {
                             }
                         }
                         ("collections-tabs", FyreControlState::Selection(vals)) => {
-                            if let Some(idx) = vals.first().and_then(|s| s.parse::<usize>().ok()) {
-                                st.active_tab = idx;
+                            if let Some(raw) = vals.first() {
+                                let idx = raw.parse::<usize>().ok().or_else(|| {
+                                    if raw.contains("UniformList") {
+                                        Some(1)
+                                    } else if raw.contains("Table") {
+                                        Some(0)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(i) = idx {
+                                    st.active_tab = i;
+                                    ops[0] = RenderOp::SetControlState {
+                                        node_id: *node_id,
+                                        state: FyreControlState::single_selection(i.to_string()),
+                                    };
+                                }
                             }
                         }
                         ("collections-disclosure", FyreControlState::Checked(v)) => {
@@ -339,36 +428,107 @@ impl ShowcaseController {
                         _ => {}
                     }
                 }
-                if self.current_path == "/forms" || self.current_path == "/collections" {
-                    self.reload();
+
+                // Enforce mutually exclusive sibling radio group incrementally.
+                if let Some(selected_q) = radio_selected {
+                    if let Some(high_id) = self.find_node_by_dom_id("form-radio-high") {
+                        ops.push(RenderOp::SetControlState {
+                            node_id: high_id,
+                            state: FyreControlState::Checked(selected_q == "high"),
+                        });
+                    }
+                    if let Some(ultra_id) = self.find_node_by_dom_id("form-radio-ultra") {
+                        ops.push(RenderOp::SetControlState {
+                            node_id: ultra_id,
+                            state: FyreControlState::Checked(selected_q == "ultra"),
+                        });
+                    }
+                    if let Some(lbl_id) = self.find_text_target_node("form-radio-status") {
+                        ops.push(RenderOp::SetText {
+                            node_id: lbl_id,
+                            text: format!("Active quality: {selected_q}"),
+                        });
+                    }
                 }
+
+                if let Some(pct) = new_blur_pct
+                    && let Some(lbl_id) = self.find_text_target_node("form-blur-label")
+                {
+                    ops.push(RenderOp::SetText {
+                        node_id: lbl_id,
+                        text: format!("Surface Blur ({pct}%)"),
+                    });
+                }
+
+                self.emit_incremental_ops(ops);
             }
 
-            // ---- Route 7: /indicators ----
+            // ---- Route 7: /indicators (incremental updates) ----
             (FyreInputEvent::Activate { .. }, "btn-progress-step") => {
-                if let Ok(mut st) = self.state.lock() {
+                let next_val = if let Ok(mut st) = self.state.lock() {
                     st.progress_value = (st.progress_value + 0.1).min(1.0);
-                }
-                self.reload();
+                    st.progress_value
+                } else {
+                    0.0
+                };
+                self.emit_indicator_diff(next_val);
             }
             (FyreInputEvent::Activate { .. }, "btn-progress-reset") => {
                 if let Ok(mut st) = self.state.lock() {
                     st.progress_value = 0.0;
                 }
-                self.reload();
+                self.emit_indicator_diff(0.0);
             }
 
-            // ---- Route 11: /animations ----
+            // ---- Route 11: /animations (incremental diff triggers smooth GPUI with_animation!) ----
             (FyreInputEvent::Activate { .. }, "btn-anim-toggle") => {
-                if let Ok(mut st) = self.state.lock() {
+                let expanded = if let Ok(mut st) = self.state.lock() {
                     st.animation_expanded = !st.animation_expanded;
+                    st.animation_expanded
+                } else {
+                    false
+                };
+                let mut ops = Vec::new();
+                if let Some(target_id) = self.find_node_by_dom_id("anim-target") {
+                    let next_style = if expanded {
+                        ".w(360) .h(76) .bg(#ff5a1f) .rounded(16) .p(14) .shadow_lg()"
+                    } else {
+                        ".w(200) .h(52) .bg(#38bdf8) .rounded(8) .p(10) .shadow_sm()"
+                    };
+                    ops.push(RenderOp::SetAttribute {
+                        node_id: target_id,
+                        name: "style".to_owned(),
+                        value: next_style.to_owned(),
+                    });
                 }
-                self.reload();
+                if let Some(lbl_id) = self.find_text_target_node("anim-target-label") {
+                    ops.push(RenderOp::SetText {
+                        node_id: lbl_id,
+                        text: if expanded {
+                            "Expanded GPU Surface (360×76)".to_owned()
+                        } else {
+                            "Compact Surface (200×52)".to_owned()
+                        },
+                    });
+                }
+                if !ops.is_empty() {
+                    self.emit_incremental_ops(ops);
+                }
             }
             (FyreInputEvent::Activate { .. }, "btn-toggle-reduced-motion") => {
-                let current = self.engine.host().client_profile().reduced_motion;
-                self.engine.set_reduced_motion(!current);
-                self.reload();
+                let next_rm = !self.engine.host().client_profile().reduced_motion;
+                self.engine.set_reduced_motion(next_rm);
+                if let Some(rm_id) = self.find_text_target_node("anim-rm-label") {
+                    let txt = if next_rm {
+                        "Reduced Motion ACTIVE (instant snap, 0ms transition)"
+                    } else {
+                        "Full Motion enabled (smooth GPUI transitions)"
+                    };
+                    self.emit_incremental_ops(vec![RenderOp::SetText {
+                        node_id: rm_id,
+                        text: txt.to_owned(),
+                    }]);
+                }
             }
 
             // ---- Route 13: /navigation ----
@@ -395,6 +555,7 @@ impl ShowcaseController {
                     &vml,
                     FyrePresentationHint::Sheet,
                 );
+                self.sync_current_path();
             }
             (FyreInputEvent::Activate { .. }, "nav-open-cover") => {
                 let vml = route_navigation_detail(2);
@@ -404,6 +565,7 @@ impl ShowcaseController {
                     &vml,
                     FyrePresentationHint::FullScreenCover,
                 );
+                self.sync_current_path();
             }
             (FyreInputEvent::Activate { .. }, "dlg-alert") => {
                 self.engine.host_mut().request_dialog(
@@ -485,17 +647,24 @@ impl ShowcaseController {
         };
         let _ = self.engine.respond_dialog(self.tab_id, request_id, response);
         if let Ok(mut st) = self.state.lock() {
-            st.dialog_status = summary;
+            st.dialog_status.clone_from(&summary);
         }
-        if self.current_path == "/navigation" {
-            self.reload();
+        if self.current_path == "/navigation"
+            && let Some(st_id) = self.find_text_target_node("dlg-status")
+        {
+            self.emit_incremental_ops(vec![RenderOp::SetText { node_id: st_id, text: summary }]);
         }
     }
 
     /// Executes a live 200-operation incremental `RenderOp` diff burst on `/benchmark`.
     pub fn run_benchmark_burst(&mut self) -> (f64, usize) {
-        let cell_ids: Vec<(usize, FyreNodeId)> = (0..8)
-            .filter_map(|i| self.find_node_by_dom_id(&format!("bench-cell-{i}")).map(|id| (i, id)))
+        let cell_ids: Vec<(usize, FyreNodeId, FyreNodeId)> = (0..8)
+            .filter_map(|i| {
+                let dom_id = format!("bench-cell-{i}");
+                let el_id = self.find_node_by_dom_id(&dom_id)?;
+                let txt_id = self.find_text_target_node(&dom_id).unwrap_or(el_id);
+                Some((i, el_id, txt_id))
+            })
             .collect();
         if cell_ids.is_empty() {
             return (0.0, 0);
@@ -503,15 +672,15 @@ impl ShowcaseController {
 
         let mut ops = Vec::with_capacity(200);
         for step in 0..200usize {
-            let (cell_idx, nid) = cell_ids[step % cell_ids.len()];
+            let (cell_idx, el_id, txt_id) = cell_ids[step % cell_ids.len()];
             if step % 2 == 0 {
                 ops.push(RenderOp::SetText {
-                    node_id: nid,
+                    node_id: txt_id,
                     text: format!("Cell {cell_idx:02} · op #{:03}", step + 1),
                 });
             } else {
                 ops.push(RenderOp::SetAttribute {
-                    node_id: nid,
+                    node_id: el_id,
                     name: "data-op".to_owned(),
                     value: (step + 1).to_string(),
                 });
@@ -526,13 +695,13 @@ impl ShowcaseController {
             st.bench_last_us = elapsed_us;
             st.bench_ops_applied += op_count;
         }
-        if let Some(lat_id) = self.find_node_by_dom_id("bench-latency") {
+        if let Some(lat_id) = self.find_text_target_node("bench-latency") {
             let total = self.state.lock().map(|s| s.bench_ops_applied).unwrap_or(op_count);
             let mut update_ops = vec![RenderOp::SetText {
                 node_id: lat_id,
                 text: format!("{elapsed_us:.1} µs"),
             }];
-            if let Some(ops_id) = self.find_node_by_dom_id("bench-ops") {
+            if let Some(ops_id) = self.find_text_target_node("bench-ops") {
                 update_ops.push(RenderOp::SetText {
                     node_id: ops_id,
                     text: format!("Total benchmark ops applied: {total}"),
@@ -541,6 +710,46 @@ impl ShowcaseController {
             self.emit_incremental_ops(update_ops);
         }
         (elapsed_us, op_count)
+    }
+
+    fn emit_indicator_diff(&mut self, value: f64) {
+        let pct = (value * 100.0).round() as i64;
+        let val_str = format!("{value:.2}");
+        let mut ops = Vec::new();
+        if let Some(p_id) = self.find_node_by_dom_id("indicator-progress") {
+            ops.push(RenderOp::SetAttribute {
+                node_id: p_id,
+                name: "value".to_owned(),
+                value: val_str.clone(),
+            });
+            ops.push(RenderOp::SetAttribute {
+                node_id: p_id,
+                name: "aria-valuenow".to_owned(),
+                value: pct.to_string(),
+            });
+        }
+        if let Some(g_id) = self.find_node_by_dom_id("indicator-gauge") {
+            ops.push(RenderOp::SetAttribute {
+                node_id: g_id,
+                name: "value".to_owned(),
+                value: val_str,
+            });
+        }
+        if let Some(h_id) = self.find_text_target_node("indicator-heading") {
+            ops.push(RenderOp::SetText {
+                node_id: h_id,
+                text: format!("Shader Pipeline Warmup ({pct}%)"),
+            });
+        }
+        if let Some(s_id) = self.find_text_target_node("indicator-live-status") {
+            ops.push(RenderOp::SetText {
+                node_id: s_id,
+                text: format!("Live status: {pct}% compiled (hover for tooltip)"),
+            });
+        }
+        if !ops.is_empty() {
+            self.emit_incremental_ops(ops);
+        }
     }
 
     fn bump_counter(&mut self, delta: i64, reason: &str) {
@@ -558,10 +767,10 @@ impl ShowcaseController {
             .map(|s| (s.counter, s.last_action.clone()))
             .unwrap_or((0, String::new()));
         let mut ops = Vec::new();
-        if let Some(val_id) = self.find_node_by_dom_id("counter-value") {
+        if let Some(val_id) = self.find_text_target_node("counter-value") {
             ops.push(RenderOp::SetText { node_id: val_id, text: count.to_string() });
         }
-        if let Some(st_id) = self.find_node_by_dom_id("counter-status") {
+        if let Some(st_id) = self.find_text_target_node("counter-status") {
             ops.push(RenderOp::SetText { node_id: st_id, text: status });
         }
         if !ops.is_empty() {
@@ -581,6 +790,22 @@ impl ShowcaseController {
             .values()
             .find(|n| n.attr("id") == Some(dom_id))
             .map(|n| n.id)
+    }
+
+    /// Resolves the target node ID for `RenderOp::SetText` on an element `id="..."` — returning
+    /// its first `FyreNodeKind::Text` child if present so both `crane-mock` and `FyreNodeStore`
+    /// update the exact rendered text node in place.
+    fn find_text_target_node(&self, dom_id: &str) -> Option<FyreNodeId> {
+        let store = &self.engine.session(self.tab_id)?.store;
+        let el = store.nodes().values().find(|n| n.attr("id") == Some(dom_id))?;
+        for &cid in &el.child_ids {
+            if let Some(child) = store.get(cid)
+                && child.kind == fyre_bridge::FyreNodeKind::Text
+            {
+                return Some(cid);
+            }
+        }
+        Some(el.id)
     }
 
     /// Returns the raw source text for the active Source Inspector tab (`VML`, `gpui.vss`, `tokens.vss`).
@@ -672,7 +897,10 @@ impl ShowcaseController {
                     &item.attrs,
                 );
                 let reg = self.engine.registry();
-                let lookup = reg.read().expect("reg lock").lookup(&item.tag);
+                let lookup = reg
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup(&item.tag);
                 match lookup {
                     fyre_gpui::TagLookupResult::Unknown => {
                         self.engine.diagnostics_mut().record(
@@ -840,7 +1068,8 @@ fn highlight_vml_line(line: &str) -> Vec<HighlightSpan> {
                     });
                 } else {
                     let p0 = i;
-                    i += 1;
+                    let step = line[p0..].chars().next().map_or(1, char::len_utf8);
+                    i += step;
                     out.push(HighlightSpan {
                         kind: HighlightTokenKind::Plain,
                         text: line[p0..i].to_owned(),

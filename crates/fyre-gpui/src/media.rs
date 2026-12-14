@@ -4,7 +4,7 @@
 //! (`SPEC.md` §8.2 & §10.1–§10.2).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use fyre_bridge::{
     FyreDiagnostic, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreNodeId, diag_codes,
     sha256_hex,
 };
-use gpui::App;
+use gpui::{App, Image as GpuiImage, ImageFormat as GpuiImageFormat};
 
 use crate::safe_attributes::SafeAttributes;
 
@@ -391,8 +391,9 @@ pub enum AsyncImagePhase {
     Failure(String),
 }
 
-/// Decoded image cache entry with sanitized downsampled pixel extents (`<= 4,096` px).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Decoded image cache entry with sanitized downsampled pixel extents (`<= 4,096` px)
+/// and optional raw [`gpui::Image`] handle for GPU texture upload.
+#[derive(Clone)]
 pub struct LoadedImageEntry {
     pub url: String,
     pub mime_type: String,
@@ -400,18 +401,48 @@ pub struct LoadedImageEntry {
     pub height: u32,
     pub downsampled: bool,
     pub bytes_len: usize,
+    pub gpui_image: Option<Arc<GpuiImage>>,
 }
+
+impl std::fmt::Debug for LoadedImageEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedImageEntry")
+            .field("url", &self.url)
+            .field("mime_type", &self.mime_type)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("downsampled", &self.downsampled)
+            .field("bytes_len", &self.bytes_len)
+            .field("has_gpui_image", &self.gpui_image.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for LoadedImageEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.mime_type == other.mime_type
+            && self.width == other.width
+            && self.height == other.height
+            && self.downsampled == other.downsampled
+            && self.bytes_len == other.bytes_len
+    }
+}
+
+impl Eq for LoadedImageEntry {}
 
 #[derive(Debug)]
 struct ImageLruState {
     capacity: usize,
     entries: HashMap<String, AsyncImagePhase>,
     order: VecDeque<String>,
+    in_flight: HashSet<String>,
 }
 
-/// Bounded LRU image loader with safe URL sanitization and 4,096px downsampling cap (`SPEC.md` §10.2).
+/// Bounded LRU image loader with safe URL sanitization, background off-UI-thread fetching,
+/// `data:image/*` decoding, and 4,096px downsampling cap (`SPEC.md` §10.2).
 pub struct FyreImageLoader {
-    state: Mutex<ImageLruState>,
+    state: Arc<Mutex<ImageLruState>>,
     fetcher: Mutex<Option<Arc<dyn FyreImageResourceFetcher>>>,
     max_edge_px: u32,
 }
@@ -426,93 +457,264 @@ impl FyreImageLoader {
     #[must_use]
     pub fn new(capacity: usize, max_edge_px: u32) -> Self {
         Self {
-            state: Mutex::new(ImageLruState {
+            state: Arc::new(Mutex::new(ImageLruState {
                 capacity: capacity.max(1),
                 entries: HashMap::new(),
                 order: VecDeque::new(),
-            }),
+                in_flight: HashSet::new(),
+            })),
             fetcher: Mutex::new(None),
             max_edge_px: max_edge_px.max(64),
         }
     }
 
     pub fn set_fetcher(&self, fetcher: Arc<dyn FyreImageResourceFetcher>) {
-        if let Ok(mut guard) = self.fetcher.lock() {
-            *guard = Some(fetcher);
-        }
+        let mut guard = self.fetcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(fetcher);
     }
 
     /// Clears the decoded image LRU cache (invoked on `handle_memory_pressure`).
     pub fn clear_cache(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            st.entries.clear();
-            st.order.clear();
-        }
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.entries.clear();
+        st.order.clear();
+        st.in_flight.clear();
     }
 
     #[must_use]
     pub fn cached_count(&self) -> usize {
-        self.state.lock().map(|s| s.entries.len()).unwrap_or(0)
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len()
     }
 
     /// Directly records an image phase (useful for local bundled/showcase images or tests).
     pub fn insert_phase(&self, url: impl Into<String>, phase: AsyncImagePhase) {
         let key = url.into();
-        if let Ok(mut st) = self.state.lock() {
-            if st.entries.contains_key(&key) {
-                st.order.retain(|k| k != &key);
-            } else if st.entries.len() >= st.capacity
-                && let Some(evicted) = st.order.pop_front()
-            {
-                st.entries.remove(&evicted);
-            }
-            st.order.push_back(key.clone());
-            st.entries.insert(key, phase);
-        }
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.in_flight.remove(&key);
+        insert_phase_locked(&mut st, key, phase);
     }
 
-    /// Queries the current phase for `url`, resolving via the configured fetcher if not yet cached.
+    /// Non-blocking UI-thread phase query: returns cached entries immediately, decodes inline
+    /// `data:image/*;base64,...` URIs, and dispatches any remote `fetcher` work onto a background
+    /// OS thread so rendering NEVER stalls on I/O (`SPEC.md` §10.2).
+    pub fn resolve_phase_nonblocking(
+        &self,
+        node_id: FyreNodeId,
+        raw_url: &str,
+        diags: &mut Vec<FyreDiagnostic>,
+        on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> AsyncImagePhase {
+        let Some(safe_url) = SafeAttributes::safe_url(node_id, "src", Some(raw_url), true, diags)
+        else {
+            return AsyncImagePhase::Failure("Unsafe or invalid image URL".to_owned());
+        };
+        {
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = st.entries.get(&safe_url).cloned() {
+                st.order.retain(|k| k != &safe_url);
+                st.order.push_back(safe_url);
+                return existing;
+            }
+            if st.in_flight.contains(&safe_url) {
+                return AsyncImagePhase::Empty;
+            }
+        }
+
+        // Handle inline `data:image/...;base64,...` directly without blocking network I/O.
+        if let Some(entry) = decode_data_image_uri(&safe_url, self.max_edge_px) {
+            let phase = AsyncImagePhase::Success(entry);
+            self.insert_phase(safe_url, phase.clone());
+            return phase;
+        }
+
+        let fetcher = self
+            .fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(f) = fetcher else {
+            return AsyncImagePhase::Empty;
+        };
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.in_flight.insert(safe_url.clone()) {
+                return AsyncImagePhase::Empty;
+            }
+        }
+
+        let state_arc = Arc::clone(&self.state);
+        let max_edge = self.max_edge_px;
+        let url_bg = safe_url;
+        std::thread::spawn(move || {
+            let phase = fetch_and_build_phase(f.as_ref(), &url_bg, max_edge);
+            {
+                let mut st =
+                    state_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.in_flight.remove(&url_bg);
+                insert_phase_locked(&mut st, url_bg, phase);
+            }
+            if let Some(cb) = on_ready {
+                cb();
+            }
+        });
+
+        AsyncImagePhase::Empty
+    }
+
+    /// Queries the current phase for `url`, resolving via inline `data:` URI or the configured
+    /// fetcher if not yet cached.
     pub fn resolve_phase(
         &self,
         node_id: FyreNodeId,
         raw_url: &str,
         diags: &mut Vec<FyreDiagnostic>,
     ) -> AsyncImagePhase {
-        let Some(safe_url) = SafeAttributes::safe_url(node_id, "src", Some(raw_url), true, diags) else {
+        let Some(safe_url) = SafeAttributes::safe_url(node_id, "src", Some(raw_url), true, diags)
+        else {
             return AsyncImagePhase::Failure("Unsafe or invalid image URL".to_owned());
         };
-        if let Ok(mut st) = self.state.lock()
-            && let Some(existing) = st.entries.get(&safe_url).cloned()
         {
-            st.order.retain(|k| k != &safe_url);
-            st.order.push_back(safe_url);
-            return existing;
+            let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = st.entries.get(&safe_url).cloned() {
+                st.order.retain(|k| k != &safe_url);
+                st.order.push_back(safe_url);
+                return existing;
+            }
         }
-        let fetcher = self.fetcher.lock().ok().and_then(|g| g.clone());
+        if let Some(entry) = decode_data_image_uri(&safe_url, self.max_edge_px) {
+            let phase = AsyncImagePhase::Success(entry);
+            self.insert_phase(safe_url, phase.clone());
+            return phase;
+        }
+        let fetcher = self
+            .fetcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let Some(f) = fetcher else {
             return AsyncImagePhase::Empty;
         };
-        let phase = match f.fetch_image_data(&safe_url, MAX_IMAGE_BYTES) {
-            Ok(res) => {
-                if res.data.len() > MAX_IMAGE_BYTES {
-                    AsyncImagePhase::Failure("Image exceeded 32 MiB size cap".to_owned())
-                } else {
-                    let (raw_w, raw_h) = probe_image_dimensions(&res.data).unwrap_or((256, 256));
-                    let (w, h, downsampled) = clamp_dimensions(raw_w, raw_h, self.max_edge_px);
-                    AsyncImagePhase::Success(LoadedImageEntry {
-                        url: safe_url.clone(),
-                        mime_type: res.mime_type.unwrap_or_else(|| "image/png".to_owned()),
-                        width: w,
-                        height: h,
-                        downsampled,
-                        bytes_len: res.data.len(),
-                    })
-                }
-            }
-            Err(err) => AsyncImagePhase::Failure(err),
-        };
+        let phase = fetch_and_build_phase(f.as_ref(), &safe_url, self.max_edge_px);
         self.insert_phase(safe_url, phase.clone());
         phase
+    }
+}
+
+fn insert_phase_locked(st: &mut ImageLruState, key: String, phase: AsyncImagePhase) {
+    if st.entries.contains_key(&key) {
+        st.order.retain(|k| k != &key);
+    } else if st.entries.len() >= st.capacity
+        && let Some(evicted) = st.order.pop_front()
+    {
+        st.entries.remove(&evicted);
+    }
+    st.order.push_back(key.clone());
+    st.entries.insert(key, phase);
+}
+
+fn fetch_and_build_phase(
+    fetcher: &dyn FyreImageResourceFetcher,
+    safe_url: &str,
+    max_edge_px: u32,
+) -> AsyncImagePhase {
+    match fetcher.fetch_image_data(safe_url, MAX_IMAGE_BYTES) {
+        Ok(res) => {
+            if res.data.len() > MAX_IMAGE_BYTES {
+                AsyncImagePhase::Failure("Image exceeded 32 MiB size cap".to_owned())
+            } else {
+                let mime = res.mime_type.unwrap_or_else(|| sniff_image_mime(&res.data).to_owned());
+                let (raw_w, raw_h) = probe_image_dimensions(&res.data).unwrap_or((256, 256));
+                let (w, h, downsampled) = clamp_dimensions(raw_w, raw_h, max_edge_px);
+                let bytes_len = res.data.len();
+                let gpui_image = detect_gpui_image_format(&mime, &res.data)
+                    .map(|fmt| Arc::new(GpuiImage::from_bytes(fmt, res.data)));
+                AsyncImagePhase::Success(LoadedImageEntry {
+                    url: safe_url.to_owned(),
+                    mime_type: mime,
+                    width: w,
+                    height: h,
+                    downsampled,
+                    bytes_len,
+                    gpui_image,
+                })
+            }
+        }
+        Err(err) => AsyncImagePhase::Failure(err),
+    }
+}
+
+/// Decodes a `data:image/<subtype>;base64,<payload>` URI into a ready [`LoadedImageEntry`].
+#[must_use]
+pub fn decode_data_image_uri(uri: &str, max_edge_px: u32) -> Option<LoadedImageEntry> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(";base64,")?;
+    let mime = meta.trim().to_ascii_lowercase();
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    let bytes = decode_base64(payload)?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let (raw_w, raw_h) = probe_image_dimensions(&bytes).unwrap_or((128, 128));
+    let (w, h, downsampled) = clamp_dimensions(raw_w, raw_h, max_edge_px);
+    let bytes_len = bytes.len();
+    let gpui_image = detect_gpui_image_format(&mime, &bytes)
+        .map(|fmt| Arc::new(GpuiImage::from_bytes(fmt, bytes)));
+    Some(LoadedImageEntry {
+        url: uri.to_owned(),
+        mime_type: mime,
+        width: w,
+        height: h,
+        downsampled,
+        bytes_len,
+        gpui_image,
+    })
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        "image/png"
+    } else if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        "image/jpeg"
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        "image/bmp"
+    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        "image/svg+xml"
+    } else {
+        "image/png"
+    }
+}
+
+fn detect_gpui_image_format(mime: &str, bytes: &[u8]) -> Option<GpuiImageFormat> {
+    if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        return Some(GpuiImageFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Some(GpuiImageFormat::Jpeg);
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some(GpuiImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(GpuiImageFormat::Webp);
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some(GpuiImageFormat::Bmp);
+    }
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some(GpuiImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(GpuiImageFormat::Jpeg),
+        "image/webp" => Some(GpuiImageFormat::Webp),
+        "image/gif" => Some(GpuiImageFormat::Gif),
+        "image/svg+xml" => Some(GpuiImageFormat::Svg),
+        "image/bmp" => Some(GpuiImageFormat::Bmp),
+        _ => None,
     }
 }
 

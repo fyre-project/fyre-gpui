@@ -1,5 +1,6 @@
-//! Minimal standalone Fyre GPUI starter (~100 lines) demonstrating clean Layer-2-only linkage
-//! (ZERO showcase or Layer-3 privacy crate dependencies).
+//! Minimal standalone Fyre GPUI starter demonstrating clean Layer-2-only linkage
+//! (ZERO showcase or Layer-3 privacy crate dependencies) with native macOS menus,
+//! window titlebar, keyboard shortcuts, and clean quit-on-close.
 //!
 //! Run interactively: `cargo run -p fyre-gpui --example fyre_starter`
 //! Headless verify:   `cargo run -p fyre-gpui --example fyre_starter -- --check`
@@ -10,11 +11,16 @@ use fyre_bridge::{
     FyreClientProfile, FyreHost, FyreInputEvent, FyreNodeId, LocalVmlMockHost, RenderOp,
     VSS_MEDIA_TYPE,
 };
-use fyre_gpui::{FyreEngine, FyreRootView, parse_color_str};
-use gpui::{
-    AppContext, Application, Bounds, FontWeight, IntoElement, ParentElement, Styled, WindowBounds,
-    WindowOptions, div, px, size,
+use fyre_gpui::{
+    FyreCopy, FyreCut, FyreEngine, FyrePaste, FyreRootView, FyreSelectAll, parse_color_str,
 };
+use gpui::{
+    AppContext, Application, Bounds, Context, FontWeight, InteractiveElement, IntoElement,
+    KeyBinding, Menu, MenuItem, OsAction, ParentElement, Render, Styled, SystemMenuType,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+};
+
+gpui::actions!(fyre_starter, [StarterQuit, StarterCloseWindow]);
 
 const STARTER_VSS: &str = r#"
 @layer components {
@@ -44,6 +50,21 @@ const STARTER_VML: &str = r#"<!doctype gpui+vml>
   </body>
 </vml>"#;
 
+struct StarterWindow {
+    root: gpui::Entity<FyreRootView<LocalVmlMockHost>>,
+}
+
+impl Render for StarterWindow {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_action(|_: &StarterCloseWindow, window, _cx| {
+                window.remove_window();
+            })
+            .child(self.root.clone())
+    }
+}
+
 fn build_starter_engine() -> (Arc<Mutex<FyreEngine<LocalVmlMockHost>>>, fyre_bridge::FyreTabId) {
     let mut host = LocalVmlMockHost::new(FyreClientProfile::default());
     host.register_stylesheet("/styles/starter.vss", VSS_MEDIA_TYPE, STARTER_VSS);
@@ -59,7 +80,7 @@ fn build_starter_engine() -> (Arc<Mutex<FyreEngine<LocalVmlMockHost>>>, fyre_bri
             && let Some(text_node) = label.children.first()
         {
             let next = {
-                let mut g = clicks_cb.lock().expect("clicks lock");
+                let mut g = clicks_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 *g += 1;
                 *g
             };
@@ -91,9 +112,13 @@ fn build_starter_engine() -> (Arc<Mutex<FyreEngine<LocalVmlMockHost>>>, fyre_bri
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(8.0))
-                    .bg(parse_color_str("#1e293b").expect("color"))
+                    .bg(parse_color_str("#1e293b").unwrap_or_else(gpui::black))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_color(parse_color_str("#94a3b8").expect("color")).child(detail))
+                    .child(
+                        div()
+                            .text_color(parse_color_str("#94a3b8").unwrap_or_else(gpui::white))
+                            .child(detail),
+                    )
                     .into_any_element()
             }),
         )
@@ -126,7 +151,7 @@ fn main() {
     let (engine, tab_id) = build_starter_engine();
 
     if check_only {
-        let mut guard = engine.lock().expect("engine lock");
+        let mut guard = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let manifest = guard.boot_manifest().expect("boot manifest").clone();
         assert_eq!(manifest.dialect, "gpui");
         assert!(manifest.elements.iter().any(|e| e.tag_name == "BadgeCard"));
@@ -152,14 +177,65 @@ fn main() {
     }
 
     Application::new().run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(720.0), px(420.0)), cx);
-        cx.open_window(
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        cx.on_action(|_: &StarterQuit, cx| cx.quit());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", StarterQuit, None),
+            KeyBinding::new("cmd-w", StarterCloseWindow, None),
+            KeyBinding::new("cmd-x", FyreCut, None),
+            KeyBinding::new("cmd-c", FyreCopy, None),
+            KeyBinding::new("cmd-v", FyrePaste, None),
+            KeyBinding::new("cmd-a", FyreSelectAll, None),
+        ]);
+        cx.set_menus(vec![
+            Menu {
+                name: "Fyre GPUI Starter".into(),
+                items: vec![
+                    MenuItem::os_submenu("Services", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Fyre GPUI Starter", StarterQuit),
+                ],
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![MenuItem::action("Close Window", StarterCloseWindow)],
+            },
+            Menu {
+                name: "Edit".into(),
+                items: vec![
+                    MenuItem::os_action("Cut", FyreCut, OsAction::Cut),
+                    MenuItem::os_action("Copy", FyreCopy, OsAction::Copy),
+                    MenuItem::os_action("Paste", FyrePaste, OsAction::Paste),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Select All", FyreSelectAll, OsAction::SelectAll),
+                ],
+            },
+        ]);
+
+        let bounds = Bounds::centered(None, size(px(760.0), px(460.0)), cx);
+        let _ = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(560.0), px(360.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Fyre GPUI Starter".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
-            |_w, cx| cx.new(|_| FyreRootView::new(Arc::clone(&engine), tab_id)),
-        )
-        .expect("open starter window");
+            move |window, cx| {
+                let root = cx.new(|cx| {
+                    FyreRootView::new_with_window(Arc::clone(&engine), tab_id, window, cx)
+                });
+                cx.new(|_| StarterWindow { root })
+            },
+        );
+        cx.activate(true);
     });
 }

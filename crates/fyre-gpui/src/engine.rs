@@ -35,6 +35,20 @@ use crate::registry::{
 };
 use crate::store::{FyreNodeSnapshot, FyreNodeStore};
 
+/// Split-borrowed runtime services & tab session passed into the zero-copy GPUI renderer
+/// so `render_tab_tree` borrows `&FyreNodeStore` directly without per-frame DOM deep-cloning.
+pub struct EngineRenderParts<'a> {
+    pub session: &'a mut FyreTabSession,
+    pub registry: &'a Arc<RwLock<FyreElementRegistry>>,
+    pub capabilities: &'a Arc<RwLock<FyreCapabilityRegistry>>,
+    pub modifier_parser: &'a Arc<GpuiModifierParser>,
+    pub font_registry: &'a Arc<Mutex<FyreFontRegistry>>,
+    pub image_loader: &'a Arc<FyreImageLoader>,
+    pub diagnostics: &'a mut FyreDiagnosticLog,
+    pub color_scheme: FyreColorScheme,
+    pub reduced_motion: bool,
+}
+
 /// Per-tab runtime state owned by [`FyreEngine`] (`SPEC.md` §4.1).
 pub struct FyreTabSession {
     pub tab_id: FyreTabId,
@@ -43,6 +57,10 @@ pub struct FyreTabSession {
     pub geometry: Arc<GeometrySnapshot>,
     pub connection_state: FyreConnectionState,
     pub active_lifecycle: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
+    /// Snapshot of the outgoing document captured right before `ReplaceRoot` overwrites `store`.
+    pending_outgoing_snapshot: Option<FyreNodeSnapshot>,
+    /// Frozen underlying page DOM preserved while a `Sheet` or `FullScreenCover` modal is open.
+    pub modal_background_store: Option<FyreNodeStore>,
     pub last_failed_url: Option<String>,
     pub last_error_message: Option<String>,
     pub last_status_code: Option<u16>,
@@ -62,6 +80,8 @@ impl FyreTabSession {
             geometry: Arc::new(GeometrySnapshot::new()),
             connection_state: FyreConnectionState::Launch,
             active_lifecycle: None,
+            pending_outgoing_snapshot: None,
+            modal_background_store: None,
             last_failed_url: None,
             last_error_message: None,
             last_status_code: None,
@@ -373,7 +393,8 @@ impl<H: FyreHost> FyreEngine<H> {
         }
 
         let (manifest, custom_mod_names) = {
-            let reg = self.registry.read().expect("registry lock");
+            let reg =
+                self.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             (reg.freeze_boot_manifest(cap_ids), reg.custom_modifier_names())
         };
 
@@ -417,7 +438,38 @@ impl<H: FyreHost> FyreEngine<H> {
 
         self.boot_manifest = Some(manifest);
         self.started = true;
-        Ok(self.boot_manifest.as_ref().expect("set above"))
+        Ok(self.boot_manifest.as_ref().unwrap_or_else(|| unreachable!("boot_manifest set above")))
+    }
+
+    /// Returns disjoint borrows of the active [`FyreTabSession`] and shared runtime services for
+    /// zero-copy GPUI rendering without cloning [`FyreNodeStore`] every frame.
+    pub fn render_parts_mut(&mut self, tab_id: FyreTabId) -> Option<EngineRenderParts<'_>> {
+        let color_scheme = self.host.client_profile().color_scheme;
+        let reduced_motion = self.reduced_motion;
+        let session = self.tabs.get_mut(&tab_id)?;
+        Some(EngineRenderParts {
+            session,
+            registry: &self.registry,
+            capabilities: &self.capabilities,
+            modifier_parser: &self.modifier_parser,
+            font_registry: &self.font_registry,
+            image_loader: &self.image_loader,
+            diagnostics: &mut self.diagnostics,
+            color_scheme,
+            reduced_motion,
+        })
+    }
+
+    /// Flushes queued GPUI capability side-effects (`write_to_clipboard`, `open_url`, `prompt_for_paths`).
+    pub fn flush_gpui_capabilities(&self, cx: &mut gpui::App) {
+        let caps = self.capabilities.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        caps.flush_gpui_actions(cx);
+    }
+
+    /// Syncs GPUI OS clipboard contents into the built-in `fyre.clipboard` backend.
+    pub fn sync_clipboard_from_gpui(&self, cx: &gpui::App) {
+        let caps = self.capabilities.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        caps.sync_clipboard_from_gpui(cx);
     }
 
     #[must_use]
@@ -569,11 +621,12 @@ impl<H: FyreHost> FyreEngine<H> {
 
     /// Dismisses an active modal sheet or fullScreenCover and syncs `history.back()` to host (`SPEC.md` §9.2).
     pub fn dismiss_modal(&mut self, tab_id: FyreTabId) -> bool {
-        let had_modal = self
-            .tabs
-            .get_mut(&tab_id)
-            .and_then(|s| s.navigation.dismiss_modal())
-            .is_some();
+        let had_modal = if let Some(s) = self.tabs.get_mut(&tab_id) {
+            s.modal_background_store = None;
+            s.navigation.dismiss_modal().is_some()
+        } else {
+            false
+        };
         if had_modal {
             let _ = self.go_back(tab_id);
         }
@@ -874,6 +927,17 @@ impl<H: FyreHost> FyreEngine<H> {
                         .tabs
                         .entry(tab_id)
                         .or_insert_with(|| FyreTabSession::new(tab_id, self.reduced_motion));
+                    // Capture the outgoing document snapshot BEFORE ReplaceRoot overwrites `store`.
+                    let has_replace = commit
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, fyre_bridge::RenderOp::ReplaceRoot { .. }));
+                    if has_replace && session.store.root_id().is_some() {
+                        let url = session.navigation.current_url().unwrap_or("").to_owned();
+                        let title = session.navigation.current_title().map(str::to_owned);
+                        session.pending_outgoing_snapshot =
+                            session.store.capture_snapshot(url, title);
+                    }
                     session.suppressing_focus_echo = true;
                     let geo = Arc::clone(&session.geometry);
                     let result = session.store.apply_commit(&commit, Some(&geo));
@@ -899,9 +963,12 @@ impl<H: FyreHost> FyreEngine<H> {
                         .or_insert_with(|| FyreTabSession::new(tab_id, self.reduced_motion));
                     let outgoing: Option<FyreNodeSnapshot> = match &nav {
                         fyre_bridge::FyreNavigationEvent::Committed { .. } => {
-                            let url = session.navigation.current_url().unwrap_or("").to_owned();
-                            let title = session.navigation.current_title().map(str::to_owned);
-                            session.store.capture_snapshot(url, title)
+                            session.pending_outgoing_snapshot.take().or_else(|| {
+                                let url =
+                                    session.navigation.current_url().unwrap_or("").to_owned();
+                                let title = session.navigation.current_title().map(str::to_owned);
+                                session.store.capture_snapshot(url, title)
+                            })
                         }
                         _ => None,
                     };
@@ -912,11 +979,37 @@ impl<H: FyreHost> FyreEngine<H> {
                         session.last_failed_url = Some(url.clone());
                         session.last_status_code = *status_code;
                         session.last_error_message = Some(message.clone());
-                    } else if matches!(nav, fyre_bridge::FyreNavigationEvent::Committed { .. }) {
+                    } else if let fyre_bridge::FyreNavigationEvent::Committed {
+                        presentation_hint,
+                        ..
+                    } = &nav
+                    {
                         session.last_failed_url = None;
                         session.last_status_code = None;
                         session.last_error_message = None;
                         session.active_lifecycle = None;
+                        if matches!(
+                            presentation_hint,
+                            FyrePresentationHint::Sheet | FyrePresentationHint::FullScreenCover
+                        ) {
+                            if let Some(ref bg_snap) = outgoing {
+                                let mut bg_store = FyreNodeStore::new();
+                                let bg_commit = RenderCommit {
+                                    tab_id,
+                                    revision: 1,
+                                    timestamp_ns: 0,
+                                    ops: vec![fyre_bridge::RenderOp::ReplaceRoot {
+                                        root: bg_snap.root.clone(),
+                                    }],
+                                    style_table: Vec::new(),
+                                    diagnostics: Vec::new(),
+                                };
+                                let _ = bg_store.apply_commit(&bg_commit, None);
+                                session.modal_background_store = Some(bg_store);
+                            }
+                        } else {
+                            session.modal_background_store = None;
+                        }
                     }
                     let has_body = session.has_rendered_body();
                     if let Some(diag) =
@@ -1100,7 +1193,8 @@ impl<H: FyreHost> FyreEngine<H> {
             return GpuiResolvedStyle::default();
         }
         let (style, diags) = {
-            let reg = self.registry.read().expect("registry lock");
+            let reg =
+                self.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let modifier_gen = reg.modifier_generation();
             self.modifier_parser.resolve_statements(
                 node_id,

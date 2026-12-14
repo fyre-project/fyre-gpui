@@ -261,8 +261,12 @@ pub struct WaiAriaMetadata {
     pub role: Option<String>,
     /// 2. `aria-label`
     pub label: Option<String>,
+    /// `aria-labelledby` (IDREF list)
+    pub labelled_by: Option<String>,
     /// 3. `aria-hint` / `aria-description`
     pub description: Option<String>,
+    /// `aria-describedby` (IDREF list)
+    pub described_by: Option<String>,
     /// 4. `aria-hidden`
     pub hidden: bool,
     /// 5. `aria-level` (`1..=6`)
@@ -301,11 +305,13 @@ impl WaiAriaMetadata {
             .or_else(|| default_role.filter(|r| !r.is_empty()).map(str::to_owned));
 
         let label = attrs.get("aria-label").cloned().filter(|s| !s.is_empty());
+        let labelled_by = attrs.get("aria-labelledby").cloned().filter(|s| !s.is_empty());
         let description = attrs
             .get("aria-description")
             .or_else(|| attrs.get("aria-hint"))
             .cloned()
             .filter(|s| !s.is_empty());
+        let described_by = attrs.get("aria-describedby").cloned().filter(|s| !s.is_empty());
         let hidden = attrs
             .get("aria-hidden")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
@@ -341,7 +347,9 @@ impl WaiAriaMetadata {
         Self {
             role,
             label,
+            labelled_by,
             description,
+            described_by,
             hidden,
             level,
             checked,
