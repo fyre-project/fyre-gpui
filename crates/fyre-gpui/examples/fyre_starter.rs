@@ -7,12 +7,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use fyre_bridge::{
-    FyreClientProfile, FyreHost, FyreInputEvent, FyreNodeId, LocalVmlMockHost, RenderOp,
-    VSS_MEDIA_TYPE,
-};
+use fyre_bridge::{FyreHost, FyreInputEvent, FyreNodeId, LocalVmlMockHost, RenderOp};
 use fyre_gpui::{
-    FyreCopy, FyreCut, FyreEngine, FyrePaste, FyreRootView, FyreSelectAll, parse_color_str,
+    FyreCopy, FyreCut, FyreEngine, FyrePaste, FyreRootView, FyreSelectAll, VSS_MEDIA_TYPE,
+    gpui_macos_profile, parse_color_str,
 };
 use gpui::{
     AppContext, Application, Bounds, Context, FontWeight, InteractiveElement, IntoElement,
@@ -39,7 +37,7 @@ const STARTER_VML: &str = r#"<!doctype gpui+vml>
     <Div class="shell">
       <Div class="hero" style=".brand_ring(#ff5a1f)">
         <Heading level="1">Fyre GPUI Starter</Heading>
-        <Text>GPU-accelerated VML 2.0 + VSS 1.0 rendered natively with Zed's GPUI.</Text>
+        <Text>GPU-accelerated VML 2.1.0 + VSS 1.1.0 rendered natively with Zed's GPUI.</Text>
         <BadgeCard title="Custom View" detail="Registered before engine.start()" />
         <HStack spacing="12">
           <Button id="btn-inc" variant="primary">Increment Counter</Button>
@@ -66,7 +64,7 @@ impl Render for StarterWindow {
 }
 
 fn build_starter_engine() -> (Arc<Mutex<FyreEngine<LocalVmlMockHost>>>, fyre_bridge::FyreTabId) {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::default());
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_stylesheet("/styles/starter.vss", VSS_MEDIA_TYPE, STARTER_VSS);
     host.register_static_route("/hello", STARTER_VML);
 

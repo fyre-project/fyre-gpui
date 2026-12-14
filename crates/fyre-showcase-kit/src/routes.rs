@@ -51,7 +51,7 @@ pub const SHOWCASE_ROUTES: [ShowcaseRoute; 16] = [
         index: 6,
         path: "/forms",
         title: "Forms & Controls",
-        subtitle: "Two-way TextField, Toggle, Slider, Stepper, Picker",
+        subtitle: "Unidirectional TextField, Toggle, Slider, Stepper, Picker",
         intentional_diagnostics: false,
     },
     ShowcaseRoute {

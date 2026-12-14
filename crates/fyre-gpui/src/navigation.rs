@@ -404,88 +404,17 @@ impl Default for FyreDeepLinkConfiguration {
 }
 
 impl FyreDeepLinkConfiguration {
-    /// Validates and resolves an incoming deep link, rejecting forbidden schemes, control bytes,
-    /// backslashes, dot-segment path traversal, and userinfo/port overrides (`FYRE-NAV-003`).
+    /// Validates and resolves an incoming deep link via [`fyre_bridge::FyreDeepLinkConfiguration`],
+    /// rejecting forbidden schemes (`javascript:`, `vbscript:`, `data:`, `file:`, `intent:`,
+    /// `content:`), control/NUL/CRLF bytes, percent-encoded escapes, backslashes, protocol-relative
+    /// URLs (`//...`), dot-segment path traversal, and userinfo/port overrides (`FYRE-NAV-003`).
     pub fn resolve(&self, raw_url: &str) -> Result<String, FyreDiagnostic> {
-        let trimmed = raw_url.trim();
-        let reject = |reason: &str| {
-            Err(FyreDiagnostic::warning(
-                diag_codes::NAV_ERROR,
-                format!("Rejected deep link '{trimmed}': {reason}"),
-            ))
+        let bridge_cfg = fyre_bridge::FyreDeepLinkConfiguration {
+            allowed_schemes: self.allowed_schemes.clone(),
+            allowed_hosts: self.allowed_hosts.clone().unwrap_or_default(),
+            custom_scheme_to_origin: self.custom_scheme_to_origin.clone(),
         };
-
-        if trimmed.is_empty() {
-            return reject("empty URL");
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\')
-            || lower.contains("%00")
-            || lower.contains("%5c")
-        {
-            return reject("contains control characters, null bytes, or backslashes");
-        }
-        if lower.starts_with("javascript:")
-            || lower.starts_with("vbscript:")
-            || lower.starts_with("data:")
-            || lower.starts_with("file:")
-        {
-            return reject("disallowed URL scheme");
-        }
-
-        let Some((scheme_raw, after_colon)) = trimmed.split_once(':') else {
-            return reject("missing URL scheme");
-        };
-        let scheme = scheme_raw.to_ascii_lowercase();
-
-        // Check custom-scheme rewrite first.
-        if let Some(origin) = self.custom_scheme_to_origin.get(&scheme) {
-            let rest = after_colon.trim_start_matches('/');
-            // Reject userinfo (`user:pass@`) or explicit port override in authority.
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let authority = &rest[..authority_end];
-            if authority.contains('@') || authority.contains(':') {
-                return reject("userinfo or port override forbidden on custom-scheme rewrite");
-            }
-            let path_and_rest = if rest.is_empty() {
-                "/".to_owned()
-            } else {
-                format!("/{rest}")
-            };
-            if has_dot_segments(&path_and_rest) {
-                return reject("dot-segment path traversal forbidden");
-            }
-            let origin_clean = origin.trim_end_matches('/');
-            return Ok(format!("{origin_clean}{path_and_rest}"));
-        }
-
-        if !self.allowed_schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme)) {
-            return reject(&format!("scheme '{scheme}' not in allowlist"));
-        }
-
-        let Some(rest) = after_colon.strip_prefix("//") else {
-            return reject("expected '://' authority separator");
-        };
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if authority.is_empty() {
-            return reject("missing host authority");
-        }
-        if authority.contains('@') {
-            return reject("userinfo forbidden in deep link");
-        }
-        let host = authority.split(':').next().unwrap_or(authority).to_ascii_lowercase();
-        if let Some(ref allowed) = self.allowed_hosts
-            && !allowed.iter().any(|h| h.eq_ignore_ascii_case(&host))
-        {
-            return reject(&format!("host '{host}' not in allowlist"));
-        }
-        let path_part = &rest[authority_end..];
-        if has_dot_segments(path_part) {
-            return reject("dot-segment path traversal forbidden");
-        }
-
-        Ok(trimmed.to_owned())
+        bridge_cfg.resolve(raw_url).map_err(|b| *b)
     }
 }
 
@@ -504,18 +433,6 @@ impl FyreDeepLinkRouter {
     pub fn route(&self, raw_url: &str) -> Result<String, FyreDiagnostic> {
         self.config.resolve(raw_url)
     }
-}
-
-fn has_dot_segments(path_part: &str) -> bool {
-    let path_only = path_part.split(['?', '#']).next().unwrap_or(path_part);
-    path_only.split('/').any(|seg| {
-        seg == "."
-            || seg == ".."
-            || seg.eq_ignore_ascii_case("%2e")
-            || seg.eq_ignore_ascii_case("%2e%2e")
-            || seg.eq_ignore_ascii_case(".%2e")
-            || seg.eq_ignore_ascii_case("%2e.")
-    })
 }
 
 // ============================================================================

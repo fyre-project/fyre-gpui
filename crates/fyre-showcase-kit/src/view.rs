@@ -249,7 +249,14 @@ impl ShowcaseView {
         palette: GpuiThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let gpu_label = self.controller.engine.host().client_profile().gpu.as_str().to_uppercase();
+        let gpu_label = self
+            .controller
+            .engine
+            .host()
+            .client_profile()
+            .gpu
+            .map_or("metal", |g| g.as_str())
+            .to_uppercase();
         let theme_label = match scheme {
             FyreColorScheme::Dark => "Dark",
             FyreColorScheme::Light => "Light",
@@ -668,6 +675,7 @@ impl Render for ShowcaseView {
             window,
             cx,
         );
+        self.controller.engine.take_pending_gpui_side_effects().flush(cx);
 
         let mut viewport_col = div()
             .flex()

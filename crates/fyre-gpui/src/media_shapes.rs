@@ -5,7 +5,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fyre_bridge::{FyreDiagnostic, GeometrySnapshot};
+use fyre_bridge::{FyreDiagnostic, GeometrySnapshot, UrlContext};
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, ElementId, FontWeight, Hsla, IntoElement,
     ObjectFit, ParentElement, PathBuilder, Pixels, Point, Rgba, SharedString, Styled, StyledImage,
@@ -72,15 +72,26 @@ pub fn render_media_and_shape_leaf(
                 attr_diags,
             )
             .max(min_v + 0.001);
-            let value =
-                SafeAttributes::finite_f64(node.id, "value", node.attr("value"), 0.0, attr_diags)
-                    .clamp(min_v, total);
+            let value = SafeAttributes::finite_f64(
+                node.id,
+                "value",
+                node.attr("value").or_else(|| node.attr("aria-valuenow")),
+                0.0,
+                attr_diags,
+            )
+            .clamp(min_v, total);
             let pct = ((value - min_v) / (total - min_v)).clamp(0.0, 1.0);
             #[allow(clippy::cast_possible_truncation)]
             let pct_f32 = pct as f32;
             let label = node
                 .attr("label")
+                .or(node.aria.label.as_deref())
                 .map(str::to_owned)
+                .unwrap_or_else(|| format!("{:.0}%", pct * 100.0));
+            let value_display = node
+                .aria
+                .value_text
+                .clone()
                 .unwrap_or_else(|| format!("{:.0}%", pct * 100.0));
             let mut el = div()
                 .flex()
@@ -99,7 +110,7 @@ pub fn render_media_and_shape_leaf(
                         } else {
                             node_text.to_owned()
                         })
-                        .child(format!("{:.0}%", pct * 100.0)),
+                        .child(value_display),
                 )
                 .child(
                     div()
@@ -125,9 +136,14 @@ pub fn render_media_and_shape_leaf(
                 attr_diags,
             )
             .max(min_v + 0.001);
-            let value =
-                SafeAttributes::finite_f64(node.id, "value", node.attr("value"), 0.0, attr_diags)
-                    .clamp(min_v, total);
+            let value = SafeAttributes::finite_f64(
+                node.id,
+                "value",
+                node.attr("value").or_else(|| node.attr("aria-valuenow")),
+                0.0,
+                attr_diags,
+            )
+            .clamp(min_v, total);
             let pct = ((value - min_v) / (total - min_v)).clamp(0.0, 1.0);
             #[allow(clippy::cast_possible_truncation)]
             let pct_f32 = pct as f32;
@@ -532,9 +548,31 @@ pub fn render_media_and_shape_leaf(
                 .into_any_element()
         }
         "Image" => {
-            let safe_src =
-                SafeAttributes::safe_url(node.id, "src", node.attr("src"), true, attr_diags);
-            let alt = node.attr("alt").unwrap_or("Image").to_owned();
+            let raw_src = node.attr("src");
+            let mut url_diags = Vec::new();
+            let safe_src = SafeAttributes::safe_url_for_context(
+                node.id,
+                "src",
+                raw_src,
+                UrlContext::Image,
+                &mut url_diags,
+            )
+            .or_else(|| {
+                let mut asset_diags = Vec::new();
+                if let Some(asset_key) =
+                    SafeAttributes::safe_bundled_asset_key(node.id, "src", raw_src, &mut asset_diags)
+                {
+                    Some(asset_key)
+                } else {
+                    attr_diags.extend(url_diags);
+                    None
+                }
+            });
+            let alt = node
+                .attr("alt")
+                .or(node.aria.label.as_deref())
+                .unwrap_or("Image")
+                .to_owned();
             let w_px = SafeAttributes::non_negative_f64(
                 node.id,
                 "width",
@@ -589,11 +627,12 @@ pub fn render_media_and_shape_leaf(
                 .into_any_element()
         }
         "Svg" => {
-            let path = node
-                .attr("path")
-                .or_else(|| node.attr("src"))
-                .unwrap_or("fyre-mark.svg")
-                .to_owned();
+            let raw_path = node.attr("path").or_else(|| node.attr("src"));
+            let path = match raw_path {
+                Some(p) => SafeAttributes::safe_bundled_asset_key(node.id, "path", Some(p), attr_diags)
+                    .unwrap_or_else(|| "fyre-mark.svg".to_owned()),
+                None => "fyre-mark.svg".to_owned(),
+            };
             let w_px = SafeAttributes::non_negative_f64(
                 node.id,
                 "width",

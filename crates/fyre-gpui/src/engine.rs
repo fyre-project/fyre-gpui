@@ -3,22 +3,26 @@
 //! navigation coordinator, live `GeometrySnapshot`, 4-tier lifecycle overlays, and bidirectional
 //! focus/scroll state) (`SPEC.md` §3, §4, §7, §8, §9, §10).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, RwLock};
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreCapabilityProvider, FyreClientProfile, FyreColorScheme, FyreConnectionState,
-    FyreContrast, FyreControlState, FyreCssEnv, FyreDiagnostic, FyreDiagnosticLog,
-    FyreDialectCapabilities, FyreDialectManifest, FyreDialogRequest, FyreDialogResponse,
-    FyreElementDefinitionSpec, FyreHost, FyreHostEvent, FyreInputEvent, FyreLifecyclePresentation,
-    FyreLifecycleTemplate, FyreLifecycleTemplateKind, FyreLifecycleTemplateTier,
-    FyreMemoryPressureLevel, FyreNodeId, FyrePresentationHint, FyreReachabilityState,
-    FyreTabId, FyreUserPreferences, FyreViewportMetrics, GeometrySnapshot, LocalVmlMockHost,
-    RenderCommit, diag_codes, validate_custom_event_json,
+    FyreCapabilityProvider, FyreClientProfile, FyreColorScheme, FyreConnectionState, FyreContrast,
+    FyreControlState, FyreCssEnv, FyreDiagnostic, FyreDiagnosticLog, FyreDialectCapabilities,
+    FyreDialectManifest, FyreDialogRequest, FyreDialogResponse, FyreElementDefinitionSpec,
+    FyreHost, FyreHostEvent, FyreInputEvent, FyreLifecyclePresentation, FyreLifecycleTemplate,
+    FyreLifecycleTemplateKind, FyreLifecycleTemplateTier, FyreMemoryPressureLevel, FyreNodeId,
+    FyrePresentationHint, FyreReachabilityState, FyreTabId, FyreUserPreferences,
+    FyreViewportMetrics, GeometrySnapshot, LocalVmlMockHost, RenderCommit, diag_codes,
+    validate_custom_event_json,
 };
 
-use crate::capabilities::FyreCapabilityRegistry;
+use crate::FYRE_DIALECT;
+use crate::capabilities::{
+    FyreCapabilityRegistry, GpuiCapabilityAction, flush_gpui_actions_list,
+};
 use crate::media::{
     FontLoadOutcome, FyreFontRegistry, FyreFontResourceFetcher, FyreImageLoader,
     FyreImageResourceFetcher,
@@ -33,7 +37,34 @@ use crate::navigation::{
 use crate::registry::{
     CustomViewBuilder, FyreElementRegistry, NativeFunctionHandler, ThrowingViewBuilder,
 };
+use crate::safe_attributes::FyreAccessibilityTree;
 use crate::store::{FyreNodeSnapshot, FyreNodeStore};
+
+/// Queued GPUI main-thread side-effects drained while holding [`FyreEngine`] and flushed
+/// strictly AFTER releasing the engine mutex (`SPEC.md` deadlock safety).
+#[derive(Default)]
+pub struct PendingGpuiSideEffects {
+    pub capability_actions: Vec<GpuiCapabilityAction>,
+    pub pending_fonts: Vec<Cow<'static, [u8]>>,
+}
+
+impl PendingGpuiSideEffects {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.capability_actions.is_empty() && self.pending_fonts.is_empty()
+    }
+
+    /// Flushes pending font registrations and capability actions onto GPUI's `App`
+    /// without holding any [`FyreEngine`] lock.
+    pub fn flush(self, cx: &mut gpui::App) {
+        if !self.pending_fonts.is_empty() {
+            let _ = cx.text_system().add_fonts(self.pending_fonts);
+        }
+        if !self.capability_actions.is_empty() {
+            flush_gpui_actions_list(self.capability_actions, cx);
+        }
+    }
+}
 
 /// Split-borrowed runtime services & tab session passed into the zero-copy GPUI renderer
 /// so `render_tab_tree` borrows `&FyreNodeStore` directly without per-frame DOM deep-cloning.
@@ -55,12 +86,15 @@ pub struct FyreTabSession {
     pub store: FyreNodeStore,
     pub navigation: NavigationCoordinator,
     pub geometry: Arc<GeometrySnapshot>,
+    /// Live resolved 14-attribute WAI-ARIA accessibility tree updated on every GPUI render pass.
+    pub accessibility: FyreAccessibilityTree,
     pub connection_state: FyreConnectionState,
     pub active_lifecycle: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
     /// Snapshot of the outgoing document captured right before `ReplaceRoot` overwrites `store`.
     pending_outgoing_snapshot: Option<FyreNodeSnapshot>,
-    /// Frozen underlying page DOM preserved while a `Sheet` or `FullScreenCover` modal is open.
-    pub modal_background_store: Option<FyreNodeStore>,
+    /// Frozen underlying page DOM preserved while a `Sheet` or `FullScreenCover` modal is open
+    /// (cached `Arc<FyreNodeStore>` — zero per-frame deep copy!).
+    pub modal_background_store: Option<Arc<FyreNodeStore>>,
     pub last_failed_url: Option<String>,
     pub last_error_message: Option<String>,
     pub last_status_code: Option<u16>,
@@ -78,6 +112,7 @@ impl FyreTabSession {
             store: FyreNodeStore::new(),
             navigation: NavigationCoordinator::new(),
             geometry: Arc::new(GeometrySnapshot::new()),
+            accessibility: FyreAccessibilityTree::new(),
             connection_state: FyreConnectionState::Launch,
             active_lifecycle: None,
             pending_outgoing_snapshot: None,
@@ -357,20 +392,36 @@ impl<H: FyreHost> FyreEngine<H> {
         res
     }
 
-    /// Registers a Layer-2 or opt-in Layer-3 capability provider before `start()` (`SPEC.md` §8.1).
+    /// Registers a Layer-2 or opt-in Layer-3 capability provider (`SPEC.md` §3.5 & §8.1).
+    ///
+    /// Unlike elements, modifiers, and native functions (which freeze immutably at `engine.start()`),
+    /// runtime capability availability remains dynamically observable cleanly per `SPEC.md` §3.5.
     pub fn register_capability(&mut self, provider: Arc<dyn FyreCapabilityProvider>) {
-        let id = provider.capability_id().to_owned();
+        let id = provider.capability_id().trim().to_owned();
+        if id.is_empty() {
+            return;
+        }
         if let Ok(mut caps) = self.capabilities.write() {
             caps.register(provider);
         }
         self.host.register_capability_id(&id);
     }
 
+    /// Unregisters a runtime capability provider and updates dynamic host capability availability.
     pub fn unregister_capability(&mut self, capability_id: &str) {
         if let Ok(mut caps) = self.capabilities.write() {
             caps.unregister(capability_id);
         }
         self.host.unregister_capability_id(capability_id);
+    }
+
+    /// Returns the live sorted list of currently active capability IDs (`SPEC.md` §3.5).
+    #[must_use]
+    pub fn capability_ids(&self) -> Vec<String> {
+        self.capabilities
+            .read()
+            .map(|c| c.capability_ids())
+            .unwrap_or_default()
     }
 
     /// Freezes the boot-time [`FyreDialectManifest`], publishes it + `@supports` probe +
@@ -460,10 +511,31 @@ impl<H: FyreHost> FyreEngine<H> {
         })
     }
 
+    /// Drains all queued GPUI main-thread capability actions and pending font byte buffers so
+    /// the caller can release any [`FyreEngine`] mutex BEFORE flushing them onto GPUI's `App`.
+    #[must_use]
+    pub fn take_pending_gpui_side_effects(&self) -> PendingGpuiSideEffects {
+        let capability_actions = self
+            .capabilities
+            .read()
+            .map(|c| c.take_pending_gpui_actions())
+            .unwrap_or_default();
+        let pending_fonts = self
+            .font_registry
+            .lock()
+            .map(|mut f| f.take_pending_gpui_fonts())
+            .unwrap_or_default();
+        PendingGpuiSideEffects { capability_actions, pending_fonts }
+    }
+
     /// Flushes queued GPUI capability side-effects (`write_to_clipboard`, `open_url`, `prompt_for_paths`).
     pub fn flush_gpui_capabilities(&self, cx: &mut gpui::App) {
-        let caps = self.capabilities.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        caps.flush_gpui_actions(cx);
+        let actions = self
+            .capabilities
+            .read()
+            .map(|c| c.take_pending_gpui_actions())
+            .unwrap_or_default();
+        flush_gpui_actions_list(actions, cx);
     }
 
     /// Syncs GPUI OS clipboard contents into the built-in `fyre.clipboard` backend.
@@ -650,12 +722,14 @@ impl<H: FyreHost> FyreEngine<H> {
         removed || host_ok
     }
 
-    /// Dispatches a user interaction event from GPUI to the host, enforcing:
+    /// Dispatches a strictly unidirectional user interaction event (`tags 0..=6`) from GPUI
+    /// to the host, enforcing:
     /// - Frozen snapshot event suppression (`FYRE-EVT-002`)
     /// - Disabled/unmounted node suppression (`FYRE-EVT-002`)
-    /// - Strict RFC 8259 JSON validation for `CustomEvent` / `AttributeMutation` (`FYRE-EVT-001`)
+    /// - Strict RFC 8259 JSON validation for `CustomEvent` (`FYRE-EVT-001`)
     /// - Focus echo prevention (`SPEC.md` §10.4)
-    pub fn dispatch_input(&mut self, tab_id: FyreTabId, event: FyreInputEvent) -> bool {
+    /// - Monotonic `edit_revision` tracking on `EditControl` WITHOUT mutating DOM attributes locally!
+    pub fn dispatch_input(&mut self, tab_id: FyreTabId, mut event: FyreInputEvent) -> bool {
         let Some(session) = self.tabs.get_mut(&tab_id) else {
             self.diagnostics.record(FyreDiagnostic::warning(
                 diag_codes::ENV_DETACHED,
@@ -677,32 +751,29 @@ impl<H: FyreHost> FyreEngine<H> {
         match &event {
             FyreInputEvent::Activate { node_id }
             | FyreInputEvent::EditControl { node_id, .. }
-            | FyreInputEvent::CustomEvent { node_id, .. }
-            | FyreInputEvent::AttributeMutation { node_id, .. } => {
-                match session.store.get(*node_id) {
-                    None => {
-                        self.diagnostics.record(
-                            FyreDiagnostic::warning(
-                                diag_codes::EVT_SUPPRESSED,
-                                format!("Suppressed input for unmounted/stale {node_id}."),
-                            )
-                            .with_node(*node_id),
-                        );
-                        return false;
-                    }
-                    Some(node) if node.is_disabled() => {
-                        self.diagnostics.record(
-                            FyreDiagnostic::info(
-                                diag_codes::EVT_SUPPRESSED,
-                                format!("Suppressed input for disabled <{}#{}>.", node.tag, node_id.0),
-                            )
-                            .with_node(*node_id),
-                        );
-                        return false;
-                    }
-                    _ => {}
+            | FyreInputEvent::CustomEvent { node_id, .. } => match session.store.get(*node_id) {
+                None => {
+                    self.diagnostics.record(
+                        FyreDiagnostic::warning(
+                            diag_codes::EVT_SUPPRESSED,
+                            format!("Suppressed input for unmounted/stale {node_id}."),
+                        )
+                        .with_node(*node_id),
+                    );
+                    return false;
                 }
-            }
+                Some(node) if node.is_disabled() => {
+                    self.diagnostics.record(
+                        FyreDiagnostic::info(
+                            diag_codes::EVT_SUPPRESSED,
+                            format!("Suppressed input for disabled <{}#{}>.", node.tag, node_id.0),
+                        )
+                        .with_node(*node_id),
+                    );
+                    return false;
+                }
+                _ => {}
+            },
             FyreInputEvent::Focus { node_id } => {
                 if session.suppressing_focus_echo || session.store.focused_node_id() == *node_id {
                     return false;
@@ -712,39 +783,29 @@ impl<H: FyreHost> FyreEngine<H> {
             _ => {}
         }
 
-        // 3. Validate JSON on `CustomEvent` / `AttributeMutation` (`FYRE-EVT-001`).
-        match &event {
-            FyreInputEvent::CustomEvent { node_id, name, detail_json: Some(json) } => {
-                if let Err(diag) = validate_custom_event_json(*node_id, name, json) {
-                    self.diagnostics.record(diag);
-                    return false;
-                }
-            }
-            FyreInputEvent::AttributeMutation {
-                node_id,
-                event_name,
-                detail_json: Some(json),
-                ..
-            } => {
-                if let Err(diag) = validate_custom_event_json(*node_id, event_name, json) {
-                    self.diagnostics.record(diag);
-                    return false;
-                }
-            }
-            _ => {}
+        // 3. Validate JSON on `CustomEvent` (`FYRE-EVT-001`).
+        if let FyreInputEvent::CustomEvent { node_id, name, detail_json: Some(json) } = &event
+            && let Err(diag) = validate_custom_event_json(*node_id, name, json)
+        {
+            self.diagnostics.record(diag);
+            return false;
         }
 
-        // 4. Optimistic local attribute update on `$binding` (`SPEC.md` §7.4).
-        if let FyreInputEvent::AttributeMutation { node_id, name, value, .. } = &event
-            && let Some(node) = session.store.get_mut(*node_id)
-        {
-            match value {
-                Some(v) => {
-                    node.attributes.insert(name.clone(), v.clone());
+        // 4. Ensure `EditControl` carries a strictly monotonic non-zero `edit_revision` and syncs
+        //    local draft state for reconciliation WITHOUT mutating DOM attributes!
+        if let FyreInputEvent::EditControl { node_id, state, edit_revision } = &mut event {
+            if let FyreControlState::Text { value, selection_start, selection_end } = state {
+                let assigned = session.store.record_local_text_edit(
+                    *node_id,
+                    value.clone(),
+                    *selection_start,
+                    *selection_end,
+                );
+                if *edit_revision == 0 {
+                    *edit_revision = assigned;
                 }
-                None => {
-                    node.attributes.remove(name);
-                }
+            } else if *edit_revision == 0 {
+                *edit_revision = session.store.next_edit_revision(*node_id);
             }
         }
 
@@ -753,43 +814,18 @@ impl<H: FyreHost> FyreEngine<H> {
         true
     }
 
-    /// Convenience helper for `$binding` two-way native state mutations (`SPEC.md` §7.4).
-    pub fn mutate_bound_attribute(
-        &mut self,
-        tab_id: FyreTabId,
-        node_id: FyreNodeId,
-        attr_name: &str,
-        value: Option<String>,
-    ) -> bool {
-        let detail_json = match &value {
-            Some(v) => {
-                let mut s = String::from("{\"value\":");
-                fyre_bridge::write_json_string(&mut s, v);
-                s.push('}');
-                Some(s)
-            }
-            None => Some("{\"value\":null}".to_owned()),
-        };
-        self.dispatch_input(
-            tab_id,
-            FyreInputEvent::AttributeMutation {
-                node_id,
-                name: attr_name.to_owned(),
-                value,
-                event_name: format!("{attr_name}Changed"),
-                detail_json,
-            },
-        )
-    }
-
-    /// Convenience helper for updating a control's state locally and notifying the host.
+    /// Convenience helper for sending a strictly unidirectional `EditControl` event with a
+    /// monotonic `edit_revision` to the host (NEVER mutates DOM attributes locally).
     pub fn edit_control(
         &mut self,
         tab_id: FyreTabId,
         node_id: FyreNodeId,
         state: FyreControlState,
     ) -> bool {
-        self.dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state })
+        self.dispatch_input(
+            tab_id,
+            FyreInputEvent::EditControl { node_id, state, edit_revision: 0 },
+        )
     }
 
     // ---- Live Runtime Environment Synchronization (`SPEC.md` §2.3 & §4.4) ----
@@ -993,19 +1029,8 @@ impl<H: FyreHost> FyreEngine<H> {
                             FyrePresentationHint::Sheet | FyrePresentationHint::FullScreenCover
                         ) {
                             if let Some(ref bg_snap) = outgoing {
-                                let mut bg_store = FyreNodeStore::new();
-                                let bg_commit = RenderCommit {
-                                    tab_id,
-                                    revision: 1,
-                                    timestamp_ns: 0,
-                                    ops: vec![fyre_bridge::RenderOp::ReplaceRoot {
-                                        root: bg_snap.root.clone(),
-                                    }],
-                                    style_table: Vec::new(),
-                                    diagnostics: Vec::new(),
-                                };
-                                let _ = bg_store.apply_commit(&bg_commit, None);
-                                session.modal_background_store = Some(bg_store);
+                                // O(1) cached frozen store (zero deep-copy rebuild!)
+                                session.modal_background_store = Some(bg_snap.cached_store_arc());
                             }
                         } else {
                             session.modal_background_store = None;
@@ -1032,24 +1057,30 @@ impl<H: FyreHost> FyreEngine<H> {
                         .entry(tab_id)
                         .or_insert_with(|| FyreTabSession::new(tab_id, self.reduced_motion));
                     session.connection_state = state.clone();
+                    let active_url = session.navigation.current_url().map(str::to_owned);
+                    let resolve_tpl = |kind: FyreLifecycleTemplateKind| {
+                        let store = self.host.lifecycle_templates();
+                        if let Some(ref url) = active_url {
+                            store
+                                .resolve_for_origin(url, kind)
+                                .or_else(|| store.resolve(kind))
+                        } else {
+                            store.resolve(kind)
+                        }
+                    };
                     match state {
                         FyreConnectionState::Connected => {
                             session.active_lifecycle = None;
                         }
                         FyreConnectionState::Launch => {
-                            if let Some((tpl, tier)) = self
-                                .host
-                                .lifecycle_templates()
-                                .resolve(FyreLifecycleTemplateKind::Launch)
+                            if let Some((tpl, tier)) = resolve_tpl(FyreLifecycleTemplateKind::Launch)
                             {
                                 session.active_lifecycle = Some((tpl.clone(), tier));
                             }
                         }
                         FyreConnectionState::Connecting => {
-                            if let Some((tpl, tier)) = self
-                                .host
-                                .lifecycle_templates()
-                                .resolve(FyreLifecycleTemplateKind::Connecting)
+                            if let Some((tpl, tier)) =
+                                resolve_tpl(FyreLifecycleTemplateKind::Connecting)
                             {
                                 session.active_lifecycle = Some((tpl.clone(), tier));
                             }
@@ -1058,10 +1089,8 @@ impl<H: FyreHost> FyreEngine<H> {
                             if let Some(r) = reason {
                                 session.last_error_message = Some(r.clone());
                             }
-                            if let Some((tpl, tier)) = self
-                                .host
-                                .lifecycle_templates()
-                                .resolve(FyreLifecycleTemplateKind::Disconnected)
+                            if let Some((tpl, tier)) =
+                                resolve_tpl(FyreLifecycleTemplateKind::Disconnected)
                             {
                                 session.active_lifecycle = Some((tpl.clone(), tier));
                             }
@@ -1075,7 +1104,7 @@ impl<H: FyreHost> FyreEngine<H> {
                             } else {
                                 FyreLifecycleTemplateKind::Error
                             };
-                            if let Some((tpl, tier)) = self.host.lifecycle_templates().resolve(kind) {
+                            if let Some((tpl, tier)) = resolve_tpl(kind) {
                                 session.active_lifecycle = Some((tpl.clone(), tier));
                             }
                         }
@@ -1091,25 +1120,44 @@ impl<H: FyreHost> FyreEngine<H> {
                 FyreHostEvent::Console(msg) => {
                     self.diagnostics.record(msg.to_diagnostic());
                 }
-                FyreHostEvent::FontFace { tab_id, font_face } => {
-                    let outcome = self
+                FyreHostEvent::FontFace { tab_id, font } => {
+                    let target_node = (font.node_id.0 != 0).then_some(font.node_id);
+                    // Snapshot fetch config and perform disk/network I/O OUTSIDE `font_registry.lock()`.
+                    let (fetcher, disk_cache_dir) = self
                         .font_registry
                         .lock()
-                        .ok()
-                        .map(|mut reg| reg.register_payload(None, &font_face));
+                        .map(|reg| reg.snapshot_fetch_config())
+                        .unwrap_or((None, None));
+                    let resolved = FyreFontRegistry::resolve_payload_bytes(
+                        target_node,
+                        &font,
+                        fetcher.as_ref(),
+                        disk_cache_dir.as_deref(),
+                    );
+                    let outcome = match resolved {
+                        Ok(raw_bytes) => self.font_registry.lock().ok().map(|mut reg| {
+                            reg.register_raw_bytes(
+                                target_node,
+                                &font.family,
+                                font.weight,
+                                font.style,
+                                font.display,
+                                raw_bytes,
+                            )
+                        }),
+                        Err(diag) => Some(FontLoadOutcome::Failed(diag)),
+                    };
                     if let Some(outcome) = outcome {
                         match outcome {
                             FontLoadOutcome::Loaded { family, .. } => {
-                                let mut json = String::from("{\"family\":");
-                                fyre_bridge::write_json_string(&mut json, &family);
-                                json.push('}');
-                                if let Some(root_id) =
-                                    self.tabs.get(&tab_id).and_then(|s| s.store.root_id())
-                                {
+                                if let Some(node_id) = target_node {
+                                    let mut json = String::from("{\"family\":");
+                                    fyre_bridge::write_json_string(&mut json, &family);
+                                    json.push('}');
                                     font_events.push((
                                         tab_id,
                                         FyreInputEvent::CustomEvent {
-                                            node_id: root_id,
+                                            node_id,
                                             name: "load".to_owned(),
                                             detail_json: Some(json),
                                         },
@@ -1119,16 +1167,14 @@ impl<H: FyreHost> FyreEngine<H> {
                             FontLoadOutcome::Failed(diag) => {
                                 let msg = diag.message.clone();
                                 self.diagnostics.record(diag);
-                                let mut json = String::from("{\"error\":");
-                                fyre_bridge::write_json_string(&mut json, &msg);
-                                json.push('}');
-                                if let Some(root_id) =
-                                    self.tabs.get(&tab_id).and_then(|s| s.store.root_id())
-                                {
+                                if let Some(node_id) = target_node {
+                                    let mut json = String::from("{\"error\":");
+                                    fyre_bridge::write_json_string(&mut json, &msg);
+                                    json.push('}');
                                     font_events.push((
                                         tab_id,
                                         FyreInputEvent::CustomEvent {
-                                            node_id: root_id,
+                                            node_id,
                                             name: "error".to_owned(),
                                             detail_json: Some(json),
                                         },

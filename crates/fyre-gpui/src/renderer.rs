@@ -7,14 +7,15 @@
 //! 4-tier lifecycle overlays (`SPEC.md` §5, §9, §10).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use fyre_bridge::{
-    FyreColorScheme, FyreControlState, FyreDiagnostic, FyreDiagnosticLog, FyreDialogKind,
-    FyreDialogResponse, FyreHost, FyreInputEvent, FyreLifecyclePresentation, FyreNodeId,
-    FyreNodeKind, FyreRect, FyreScrollAnchor, FyreScrollMetrics, FyreTabId, GeometrySnapshot,
-    LocalVmlMockHost, diag_codes,
+    FyreColorScheme, FyreControlState, FyreCssEnv, FyreDiagnostic, FyreDiagnosticLog,
+    FyreDialogKind, FyreDialogResponse, FyreHost, FyreInputEvent, FyreLifecyclePresentation,
+    FyreNodeId, FyreNodeKind, FyreRect, FyreScrollAnchor, FyreScrollMetrics, FyreTabId,
+    GeometrySnapshot, LocalVmlMockHost, UrlContext, diag_codes, key_modifiers,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context,
@@ -32,11 +33,43 @@ use crate::media_shapes::{render_async_image_fallback, render_media_and_shape_le
 use crate::modifiers::{GpuiModifierParser, GpuiResolvedStyle};
 use crate::navigation::ActiveModalPresentation;
 use crate::registry::{CustomViewContext, FyreElementRegistry, TagLookupResult};
-use crate::safe_attributes::SafeAttributes;
+use crate::safe_attributes::{
+    AriaChecked, FyreAccessibilityNode, FyreAccessibilityTree, SafeAttributes,
+};
 use crate::store::{FyreNode, FyreNodeStore, PendingScrollRequest};
 
 /// Structural limit for `<Table>` columns (`SPEC.md` §5.4 / `FYRE-VIEW-002`).
 pub const MAX_TABLE_COLUMNS: usize = 16;
+
+/// Maximum GPUI visual element nesting depth emitted before flattening deeper descendants
+/// iteratively (`FYRE-VIEW-002`). Keeps GPUI's internal recursive layout/prepaint/paint/drop
+/// traversal strictly stack-safe even on 2,000+ deep VML trees in Debug builds.
+pub const MAX_GPUI_RENDER_DEPTH: usize = 64;
+
+/// Live virtualization metrics recorded for each `<UniformList>` node (`O(visible_rows)`).
+#[derive(Debug, Default)]
+pub struct UniformListVirtualizationStats {
+    pub total_rows: AtomicUsize,
+    pub last_rendered_row_count: AtomicUsize,
+    pub cumulative_rendered_rows: AtomicUsize,
+}
+
+impl UniformListVirtualizationStats {
+    #[must_use]
+    pub fn total_rows(&self) -> usize {
+        self.total_rows.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn last_rendered_row_count(&self) -> usize {
+        self.last_rendered_row_count.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn cumulative_rendered_rows(&self) -> usize {
+        self.cumulative_rendered_rows.load(Ordering::Acquire)
+    }
+}
 
 /// Theme palette synchronized with `FyreColorScheme` (`dark` vs `light`).
 #[derive(Debug, Clone, Copy)]
@@ -181,6 +214,7 @@ pub struct GpuiHandleCache {
     pub anim_transitions: HashMap<String, AnimTransitionState>,
     pub searchable_inputs: HashMap<FyreNodeId, Arc<Mutex<TextInputState>>>,
     pub searchable_focus: HashMap<FyreNodeId, FocusHandle>,
+    pub uniform_list_stats: HashMap<FyreNodeId, Arc<UniformListVirtualizationStats>>,
 }
 
 impl GpuiHandleCache {
@@ -260,6 +294,17 @@ impl GpuiHandleCache {
         (st, fh)
     }
 
+    pub fn uniform_list_stats(
+        &mut self,
+        node_id: FyreNodeId,
+    ) -> Arc<UniformListVirtualizationStats> {
+        Arc::clone(
+            self.uniform_list_stats
+                .entry(node_id)
+                .or_insert_with(|| Arc::new(UniformListVirtualizationStats::default())),
+        )
+    }
+
     /// Prunes all handles for nodes that have been unmounted or replaced on navigation/reset.
     pub fn prune(&mut self, store: &FyreNodeStore, active_dialog_id: Option<u64>) {
         let live = store.nodes();
@@ -269,6 +314,7 @@ impl GpuiHandleCache {
         self.slider_drags.retain(|id, _| live.contains_key(id));
         self.searchable_inputs.retain(|id, _| live.contains_key(id));
         self.searchable_focus.retain(|id, _| live.contains_key(id));
+        self.uniform_list_stats.retain(|id, _| live.contains_key(id));
         {
             let mut open = self
                 .open_picker
@@ -344,10 +390,11 @@ impl GpuiHandleCache {
     }
 }
 
-/// Borrowed runtime context passed down the zero-copy render recursion.
+/// Borrowed runtime context passed through the stack-safe iterative renderer.
 struct RenderCtx<'a> {
     tab_id: FyreTabId,
-    session_ref: &'a FyreTabSession,
+    session_ref: Option<&'a FyreTabSession>,
+    accessibility: &'a mut FyreAccessibilityTree,
     registry: &'a Arc<RwLock<FyreElementRegistry>>,
     modifier_parser: &'a Arc<GpuiModifierParser>,
     image_loader: &'a Arc<FyreImageLoader>,
@@ -441,17 +488,9 @@ pub fn render_tab_tree<H: FyreHost>(
         return div().into_any_element();
     };
 
-    // Flush newly loaded remote fonts + queued GPUI capability actions.
-    {
-        let mut fonts =
-            parts.font_registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = fonts.flush_to_gpui(cx);
-    }
-    {
-        let caps = parts.capabilities.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        caps.flush_gpui_actions(cx);
-    }
-
+    // Side-effects (remote fonts & GPUI capability actions) are drained via
+    // `engine.take_pending_gpui_side_effects()` and flushed by the caller AFTER releasing
+    // any `engine.lock()` so re-entrant GPUI callbacks can never deadlock!
     let palette = GpuiThemePalette::for_scheme(parts.color_scheme);
     let geometry = Arc::clone(&parts.session.geometry);
     let pending_scrolls = parts.session.store.drain_scroll_requests();
@@ -475,11 +514,15 @@ pub fn render_tab_tree<H: FyreHost>(
         }
     }
 
-    // Reborrow `parts.session` immutably now that scroll drain & pruning are done -> zero-copy!
+    // Extract the live accessibility tree for this render pass (preserving live-region cache),
+    // then reborrow `parts.session` immutably -> zero-copy!
+    let mut accessibility = std::mem::take(&mut parts.session.accessibility);
+    accessibility.begin_frame();
     let session_ref: &FyreTabSession = &*parts.session;
     let mut rctx = RenderCtx {
         tab_id,
-        session_ref,
+        session_ref: Some(session_ref),
+        accessibility: &mut accessibility,
         registry: parts.registry,
         modifier_parser: parts.modifier_parser,
         image_loader: parts.image_loader,
@@ -506,32 +549,23 @@ pub fn render_tab_tree<H: FyreHost>(
 
     // 1. Primary body:
     //    - If a Sheet/FullScreenCover modal is active AND we preserved the underlying page in
-    //      `modal_background_store`, render the preserved background DOM underneath the modal!
-    //    - If rendering a frozen back-stack snapshot, render that frozen snapshot.
+    //      `modal_background_store`, render the cached Arc background DOM underneath the modal!
+    //    - If rendering a frozen back-stack snapshot, borrow `snap.cached_store()` in O(1) (ZERO cloning!).
     //    - Otherwise borrow `&session_ref.store` directly with ZERO cloning!
     let body_el = if active_modal.is_some()
         && let Some(ref bg_store) = session_ref.modal_background_store
         && let Some(bg_root) = bg_store.root_id()
     {
         let mut z = 1i64;
-        render_node_recursive(&mut rctx, bg_store, bg_root, true, false, &mut z, window, cx)
+        render_subtree_iterative(&mut rctx, bg_store, bg_root, true, false, &mut z, window, cx)
     } else if is_frozen {
         if let Some(snap) = session_ref.navigation.active_frozen_snapshot() {
-            let mut frozen_store = FyreNodeStore::new();
-            let commit = fyre_bridge::RenderCommit {
-                tab_id,
-                revision: 1,
-                timestamp_ns: 0,
-                ops: vec![fyre_bridge::RenderOp::ReplaceRoot { root: snap.root.clone() }],
-                style_table: Vec::new(),
-                diagnostics: Vec::new(),
-            };
-            let _ = frozen_store.apply_commit(&commit, None);
+            let frozen_store = snap.cached_store();
             if let Some(rid) = frozen_store.root_id() {
                 let mut z = 1i64;
-                render_node_recursive(
+                render_subtree_iterative(
                     &mut rctx,
-                    &frozen_store,
+                    frozen_store,
                     rid,
                     true,
                     false,
@@ -547,7 +581,7 @@ pub fn render_tab_tree<H: FyreHost>(
         }
     } else if let Some(root_id) = session_ref.store.root_id() {
         let mut z = 1i64;
-        render_node_recursive(
+        render_subtree_iterative(
             &mut rctx,
             &session_ref.store,
             root_id,
@@ -651,7 +685,7 @@ pub fn render_tab_tree<H: FyreHost>(
 
         let modal_body = if let Some(modal_root) = session_ref.store.root_id() {
             let mut z = 500i64;
-            render_node_recursive(
+            render_subtree_iterative(
                 &mut rctx,
                 &session_ref.store,
                 modal_root,
@@ -822,7 +856,7 @@ pub fn render_tab_tree<H: FyreHost>(
         let tpl_root_id = tpl.root.id;
         let commit = fyre_bridge::RenderCommit {
             tab_id,
-            revision: 1,
+            sequence: 1,
             timestamp_ns: 0,
             ops: vec![fyre_bridge::RenderOp::ReplaceRoot { root: tpl.root }],
             style_table: Vec::new(),
@@ -830,7 +864,7 @@ pub fn render_tab_tree<H: FyreHost>(
         };
         let _ = tpl_store.apply_commit(&commit, None);
         let mut z = 1000i64;
-        let tpl_el = render_node_recursive(
+        let tpl_el = render_subtree_iterative(
             &mut rctx,
             &tpl_store,
             tpl_root_id,
@@ -978,590 +1012,1251 @@ pub fn render_tab_tree<H: FyreHost>(
         );
     }
 
+    let _ = rctx;
+    parts.session.accessibility = accessibility;
     root_container.into_any_element()
 }
 
-/// Zero-copy recursive GPUI `AnyElement` composer covering all 57 built-in PascalCase tags,
-/// custom fault-isolated views, unknown-tag transparent child fallback, and live
-/// `GeometrySnapshot` prepaint bounds recording.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn render_node_recursive(
+enum AssembleKind {
+    Fragment {
+        child_count: usize,
+    },
+    TransparentGroup {
+        child_count: usize,
+    },
+    CustomView {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        child_count: usize,
+    },
+    Tooltip {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        tip_text: String,
+        my_z: i64,
+        child_count: usize,
+    },
+    AsyncImage {
+        leading_img: Option<AnyElement>,
+        child_count: usize,
+    },
+    Table {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        col_titles: Vec<String>,
+        my_z: i64,
+        child_count: usize,
+    },
+    TableRow {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        my_z: i64,
+        child_count: usize,
+    },
+    DisclosureGroup {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        expanded: bool,
+        my_z: i64,
+        child_count: usize,
+    },
+    TabView {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        tab_headers: Vec<(FyreNodeId, String, String, bool)>,
+        has_active_body: bool,
+        my_z: i64,
+    },
+    Container {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        my_z: i64,
+        child_count: usize,
+    },
+    DeclarativeOverlays {
+        node_id: FyreNodeId,
+        style: Box<GpuiResolvedStyle>,
+        overlay_count: usize,
+        sheet_count: usize,
+        cover_count: usize,
+    },
+}
+
+enum RenderWork {
+    Visit { node_id: FyreNodeId, aria_hidden_inherited: bool, depth: usize },
+    Assemble(AssembleKind),
+}
+
+/// Stack-safe iterative pre-pass for subtrees exceeding [`MAX_GPUI_RENDER_DEPTH`]: records
+/// non-hidden WAI-ARIA metadata for every descendant and collects leaf text into a flat GPUI node
+/// so GPUI's internal layout/prepaint/paint/drop recursion can never overflow the thread stack.
+fn flatten_deep_subtree_iterative(
     rctx: &mut RenderCtx<'_>,
     store: &FyreNodeStore,
-    node_id: FyreNodeId,
+    start_id: FyreNodeId,
+    aria_hidden_inherited: bool,
+) -> AnyElement {
+    let mut stack: Vec<(FyreNodeId, bool)> = vec![(start_id, aria_hidden_inherited)];
+    let mut collected_text: Vec<String> = Vec::new();
+    const MAX_COLLECTED_FRAGMENTS: usize = 64;
+
+    while let Some((nid, hidden_parent)) = stack.pop() {
+        let Some(node) = store.get(nid) else {
+            continue;
+        };
+        if node.kind == FyreNodeKind::Text {
+            let t = node.text.trim();
+            if !t.is_empty() && collected_text.len() < MAX_COLLECTED_FRAGMENTS {
+                collected_text.push(t.to_owned());
+            }
+            continue;
+        }
+        if matches!(
+            node.tag.as_str(),
+            "head" | "title" | "meta" | "link" | "style" | "script" | "template"
+        ) {
+            continue;
+        }
+        let hidden = hidden_parent || node.aria.hidden;
+        if node.kind == FyreNodeKind::Element && !hidden && node.tag != "FontFace" {
+            let role = {
+                let guard = rctx.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .element_spec(&node.tag)
+                    .map(|s| s.default_aria_role.clone())
+                    .unwrap_or_else(|| "generic".to_owned())
+            };
+            record_aria_node(rctx, store, node, &role, None);
+        }
+        for &cid in node.child_ids.iter().rev() {
+            stack.push((cid, hidden));
+        }
+    }
+
+    if collected_text.is_empty() {
+        div().into_any_element()
+    } else {
+        div().child(collected_text.join(" ")).into_any_element()
+    }
+}
+
+fn slot_children_ids(store: &FyreNodeStore, parent: &FyreNode, slot_name: &str) -> Vec<FyreNodeId> {
+    let Some(slot_cid) = find_template_slot_child(store, parent, slot_name) else {
+        return Vec::new();
+    };
+    store
+        .get(slot_cid)
+        .filter(|s| s.tag == "template")
+        .map_or_else(|| vec![slot_cid], |s| s.child_ids.clone())
+}
+
+fn resolve_idref_text(store: &FyreNodeStore, idrefs: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for id_token in idrefs.split_whitespace() {
+        if let Some(target_id) = store.find_by_attr_id(id_token) {
+            let txt = store.text_content(target_id);
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn record_aria_node(
+    rctx: &mut RenderCtx<'_>,
+    store: &FyreNodeStore,
+    node: &FyreNode,
+    default_role: &str,
+    node_text_opt: Option<&str>,
+) {
+    let role = node
+        .aria
+        .role
+        .clone()
+        .unwrap_or_else(|| {
+            if default_role.is_empty() {
+                "generic".to_owned()
+            } else {
+                default_role.to_owned()
+            }
+        });
+
+    let label = node
+        .aria
+        .label
+        .clone()
+        .or_else(|| {
+            node.aria
+                .labelled_by
+                .as_deref()
+                .and_then(|ids| resolve_idref_text(store, ids))
+        })
+        .or_else(|| {
+            node.attr("label")
+                .or_else(|| node.attr("title"))
+                .or_else(|| node.attr("alt"))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            node_text_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            // For live regions on container tags, collect announcement text cleanly.
+            if node.aria.live != crate::safe_attributes::AriaLive::Off {
+                let txt = store.text_content(node.id);
+                let trimmed = txt.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            } else {
+                None
+            }
+        });
+
+    let description = node.aria.description.clone().or_else(|| {
+        node.aria
+            .described_by
+            .as_deref()
+            .and_then(|ids| resolve_idref_text(store, ids))
+    });
+
+    let level = node.aria.level.or_else(|| {
+        (node.tag == "Heading")
+            .then(|| node.attr("level").and_then(|v| v.trim().parse::<u8>().ok()))
+            .flatten()
+            .filter(|&l| (1..=6).contains(&l))
+    });
+
+    let checked = node.aria.checked.or(match &node.control_state {
+        Some(FyreControlState::Checked(true)) => Some(AriaChecked::True),
+        Some(FyreControlState::Checked(false)) => Some(AriaChecked::False),
+        _ => None,
+    });
+
+    let selected = node.aria.selected.or_else(|| {
+        matches!(node.tag.as_str(), "Tab" | "TableRow")
+            .then(|| SafeAttributes::explicit_bool(&node.attributes, "selected", false))
+    });
+
+    let expanded = node.aria.expanded.or_else(|| {
+        (node.tag == "DisclosureGroup").then(|| match &node.control_state {
+            Some(FyreControlState::Checked(b)) => *b,
+            _ => {
+                SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
+                    || SafeAttributes::explicit_bool(&node.attributes, "expanded", false)
+            }
+        })
+    });
+
+    let disabled = node.is_disabled();
+    let value_now = node
+        .aria
+        .value_now
+        .or_else(|| node.control_state.as_ref().and_then(FyreControlState::as_number))
+        .or_else(|| {
+            matches!(node.tag.as_str(), "Slider" | "Stepper" | "ProgressView" | "Gauge")
+                .then(|| node.attr("value").and_then(|v| v.trim().parse::<f64>().ok()))
+                .flatten()
+                .filter(|v| v.is_finite())
+        });
+    let value_min = node.aria.value_min.or_else(|| {
+        node.attr("min")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    });
+    let value_max = node.aria.value_max.or_else(|| {
+        node.attr("max")
+            .or_else(|| node.attr("total"))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    });
+    let value_text = node.aria.value_text.clone();
+    let focusable = !disabled
+        && matches!(
+            node.tag.as_str(),
+            "Button"
+                | "Link"
+                | "NavigationLink"
+                | "Checkbox"
+                | "Toggle"
+                | "Switch"
+                | "Radio"
+                | "Slider"
+                | "Stepper"
+                | "Picker"
+                | "TextField"
+                | "SecureField"
+                | "TextEditor"
+                | "Tab"
+                | "TableRow"
+                | "DisclosureGroup"
+        );
+
+    let visible_children: Vec<FyreNodeId> = node
+        .child_ids
+        .iter()
+        .copied()
+        .filter(|&cid| {
+            store
+                .get(cid)
+                .is_some_and(|c| c.kind == FyreNodeKind::Element && c.tag != "template" && !c.aria.hidden)
+        })
+        .collect();
+
+    rctx.accessibility.record_node(FyreAccessibilityNode {
+        node_id: node.id,
+        tag_name: node.tag.clone(),
+        role,
+        label,
+        description,
+        level,
+        checked,
+        selected,
+        expanded,
+        disabled,
+        value_now,
+        value_min,
+        value_max,
+        value_text,
+        live: node.aria.live,
+        focusable,
+        child_ids: visible_children,
+    });
+}
+
+/// Stack-safe iterative GPUI `AnyElement` composer covering all 57 built-in PascalCase tags,
+/// all 14 standard WAI-ARIA attributes, custom fault-isolated views (`FYRE-VIEW-001`),
+/// unknown-tag transparent child fallback (`FYRE-TAG-001`/`002`), true `O(visible_rows)`
+/// `<UniformList>` virtualization, and live `GeometrySnapshot` prepaint bounds recording.
+///
+/// Uses an explicit heap work-stack so 2,000+ deep VML trees NEVER overflow the Rust call stack!
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_subtree_iterative(
+    rctx: &mut RenderCtx<'_>,
+    store: &FyreNodeStore,
+    root_node_id: FyreNodeId,
     is_frozen: bool,
     in_lifecycle_template: bool,
     z_order: &mut i64,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let Some(node) = store.get(node_id) else {
-        return div().into_any_element();
-    };
+    let mut work: Vec<RenderWork> = vec![RenderWork::Visit {
+        node_id: root_node_id,
+        aria_hidden_inherited: false,
+        depth: 0,
+    }];
+    let mut results: Vec<AnyElement> = Vec::new();
 
-    if node.kind == FyreNodeKind::Text {
-        let txt = node.text.trim();
-        if txt.is_empty() {
-            return div().into_any_element();
-        }
-        return div().child(txt.to_owned()).into_any_element();
-    }
+    while let Some(task) = work.pop() {
+        match task {
+            RenderWork::Visit { node_id, aria_hidden_inherited, depth } => {
+                let Some(node) = store.get(node_id) else {
+                    results.push(div().into_any_element());
+                    continue;
+                };
 
-    if node.tag == "template" {
-        return div().into_any_element();
-    }
-
-    if node.kind == FyreNodeKind::Fragment || node.tag == "body" {
-        let mut container = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .min_w_0();
-        for &cid in &node.child_ids {
-            container = container.child(render_node_recursive(
-                rctx,
-                store,
-                cid,
-                is_frozen,
-                in_lifecycle_template,
-                z_order,
-                window,
-                cx,
-            ));
-        }
-        return container.into_any_element();
-    }
-
-    // 1. Resolve VSS + inline GPUI modifiers.
-    let style = rctx.resolve_style(
-        node.id,
-        &node.tag,
-        &node.resolved_styles,
-        node.inline_style.as_deref(),
-        &node.attributes,
-    );
-
-    // 2. Check named `:slotName` references (`FYRE-TAG-003`).
-    for slot_name in style.slot_refs.values() {
-        let found = find_template_slot_child(store, node, slot_name).is_some();
-        if !found {
-            rctx.diagnostics.record(
-                FyreDiagnostic::warning(
-                    diag_codes::TAG_CONTEXT,
-                    format!("Missing referenced template slot ':{slot_name}' on <{}>.", node.tag),
-                )
-                .with_node(node.id),
-            );
-        }
-    }
-
-    // 3. Exact case-sensitive registry lookup (`FYRE-TAG-001` / `FYRE-TAG-002`).
-    let (lookup, has_custom) = {
-        let guard = rctx.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.lookup(&node.tag), guard.has_custom_builder(&node.tag))
-    };
-
-    match lookup {
-        TagLookupResult::Unknown => {
-            rctx.diagnostics.record(
-                FyreDiagnostic::warning(
-                    diag_codes::TAG_UNKNOWN,
-                    format!(
-                        "Unregistered VML element <{}>; rendering children transparently.",
-                        node.tag
-                    ),
-                )
-                .with_node(node.id),
-            );
-            let mut group = div().flex().flex_col();
-            for &cid in &node.child_ids {
-                group = group.child(render_node_recursive(
-                    rctx,
-                    store,
-                    cid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            return group.into_any_element();
-        }
-        TagLookupResult::CasingMismatch { suggestion } => {
-            rctx.diagnostics.record(
-                FyreDiagnostic::warning(
-                    diag_codes::TAG_CASING,
-                    format!("Unregistered element <{}>. Did you mean <{suggestion}>?", node.tag),
-                )
-                .with_hint(format!("Did you mean <{suggestion}>?"))
-                .with_node(node.id),
-            );
-            let mut group = div().flex().flex_col();
-            for &cid in &node.child_ids {
-                group = group.child(render_node_recursive(
-                    rctx,
-                    store,
-                    cid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            return group.into_any_element();
-        }
-        TagLookupResult::Found => {}
-    }
-
-    // 4. Custom view builder (with `catch_unwind` + `Result` fault isolation -> `FYRE-VIEW-001`).
-    if has_custom {
-        let mut rendered_children = Vec::with_capacity(node.child_ids.len());
-        for &cid in &node.child_ids {
-            rendered_children.push(render_node_recursive(
-                rctx,
-                store,
-                cid,
-                is_frozen,
-                in_lifecycle_template,
-                z_order,
-                window,
-                cx,
-            ));
-        }
-        let custom_res = {
-            let guard = rctx.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ctx = CustomViewContext {
-                node,
-                store,
-                style: &style,
-                children: rendered_children,
-            };
-            guard.render_custom_view(&node.tag, &ctx, window, cx)
-        };
-        if let Some(res) = custom_res {
-            return match res {
-                Ok(el) => el,
-                Err(diag) => {
-                    rctx.diagnostics.record(diag);
-                    div().into_any_element()
-                }
-            };
-        }
-    }
-
-    // 5. Render built-in GPUI elements (`57` exact PascalCase tags).
-    *z_order += 1;
-    let my_z = *z_order;
-    let node_text = store.text_content(node.id);
-    let mut attr_diags = Vec::new();
-    let palette = rctx.palette;
-
-    let base_rendered: AnyElement = match node.tag.as_str() {
-        "TableColumn" | "FontFace" => div().into_any_element(),
-        "UniformList" => {
-            render_uniform_list_leaf(node, store, &style, my_z, rctx.geometry, palette)
-        }
-        "Tooltip" => {
-            // Render real child elements with native GPUI hover-triggered tooltip popup!
-            let tip_text = node
-                .attr("content")
-                .or_else(|| node.attr("text"))
-                .unwrap_or(&node_text)
-                .to_owned();
-            let mut children = Vec::with_capacity(node.child_ids.len());
-            for &cid in &node.child_ids {
-                children.push(render_node_recursive(
-                    rctx,
-                    store,
-                    cid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            let mut el = div().flex().flex_row().items_center().gap(px(4.0));
-            if children.is_empty() {
-                el = el.text_size(px(12.0)).text_color(palette.text_muted).child(tip_text.clone());
-            } else {
-                for ch in children {
-                    el = el.child(ch);
-                }
-            }
-            el = style.apply_to_div(el);
-            let stateful = el
-                .id(ElementId::Name(format!("fyre-tooltip-{}", node.id.0).into()))
-                .tooltip(move |_w, cx| {
-                    let view: AnyView = cx
-                        .new(|_cx| FyreTooltipView { text: tip_text.clone(), palette })
-                        .into();
-                    view
-                });
-            attach_geometry_probe_to(stateful, node.id, my_z, None, Arc::clone(rctx.geometry))
-                .into_any_element()
-        }
-        "Spacer" | "Divider" | "Text" | "Heading" | "Label" | "Badge" | "Button" | "Link"
-        | "NavigationLink" => {
-            let lifecycle_text = if node.tag == "Text"
-                && in_lifecycle_template
-                && let Some(ctx_key) = node.attr("context")
-            {
-                Some(rctx.session_ref.resolve_lifecycle_context(ctx_key, &node_text))
-            } else {
-                None
-            };
-            render_text_and_action_leaf(
-                rctx.tab_id,
-                node,
-                &style,
-                &node_text,
-                lifecycle_text,
-                my_z,
-                rctx.geometry,
-                rctx.handles,
-                rctx.callbacks,
-                palette,
-                in_lifecycle_template,
-                &mut attr_diags,
-                window,
-                cx,
-            )
-        }
-        "Checkbox" | "Toggle" | "Switch" | "Radio" | "Slider" | "Stepper" | "Picker"
-        | "TextField" | "SecureField" | "TextEditor" => render_form_control_leaf(
-            rctx.tab_id,
-            node,
-            store,
-            &style,
-            &node_text,
-            my_z,
-            rctx.geometry,
-            rctx.handles,
-            rctx.callbacks,
-            palette,
-            &mut attr_diags,
-            window,
-            cx,
-        ),
-        "ProgressView" | "Gauge" | "Spinner" | "Canvas" | "Rectangle" | "RoundedRectangle"
-        | "Circle" | "Capsule" | "Image" | "Svg" => render_media_and_shape_leaf(
-            node,
-            &style,
-            &node_text,
-            my_z,
-            rctx.geometry,
-            rctx.image_loader,
-            palette,
-            rctx.reduced_motion,
-            &mut attr_diags,
-        ),
-        "AsyncImage" => {
-            let raw_src = node.attr("src").unwrap_or("");
-            // Non-blocking image phase lookup (remote fetch runs off the UI thread!).
-            let phase =
-                rctx.image_loader.resolve_phase_nonblocking(node.id, raw_src, &mut attr_diags, None);
-            let slot_name = match node.attr("phase") {
-                Some("empty") => "phase.empty",
-                Some("success") => "phase.success",
-                Some("failure") => "phase.failure",
-                _ => match &phase {
-                    AsyncImagePhase::Empty => "phase.empty",
-                    AsyncImagePhase::Success(_) => "phase.success",
-                    AsyncImagePhase::Failure(_) => "phase.failure",
-                },
-            };
-            let has_real_pixels =
-                matches!(&phase, AsyncImagePhase::Success(e) if e.gpui_image.is_some());
-            if let Some(slot_cid) = find_template_slot_child(store, node, slot_name) {
-                let ids: Vec<FyreNodeId> = store
-                    .get(slot_cid)
-                    .filter(|s| s.tag == "template")
-                    .map_or_else(|| vec![slot_cid], |s| s.child_ids.clone());
-                let mut children = Vec::with_capacity(ids.len() + usize::from(has_real_pixels));
-                if has_real_pixels && slot_name == "phase.success" {
-                    children.push(render_async_image_fallback(node, &style, phase, palette));
-                }
-                for cid in ids {
-                    children.push(render_node_recursive(
-                        rctx,
-                        store,
-                        cid,
-                        is_frozen,
-                        in_lifecycle_template,
-                        z_order,
-                        window,
-                        cx,
-                    ));
-                }
-                wrap_plain_children(children)
-            } else {
-                render_async_image_fallback(node, &style, phase, palette)
-            }
-        }
-        "Table" => {
-            let mut col_titles = Vec::new();
-            let mut row_ids = Vec::new();
-            let mut total_cols = 0usize;
-            for &cid in &node.child_ids {
-                if let Some(c) = store.get(cid) {
-                    if c.tag == "TableColumn" {
-                        total_cols += 1;
-                        if col_titles.len() < MAX_TABLE_COLUMNS {
-                            let title = c
-                                .attr("title")
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| store.text_content(cid));
-                            col_titles.push(title);
-                        }
-                    } else if c.tag == "TableRow" {
-                        row_ids.push(cid);
+                if node.kind == FyreNodeKind::Text {
+                    let txt = node.text.trim();
+                    if txt.is_empty() {
+                        results.push(div().into_any_element());
+                    } else {
+                        results.push(div().child(txt.to_owned()).into_any_element());
                     }
-                }
-            }
-            if total_cols > MAX_TABLE_COLUMNS {
-                rctx.diagnostics.record(
-                    FyreDiagnostic::warning(
-                        diag_codes::VIEW_CONSTRAINT,
-                        format!(
-                            "<Table> has {total_cols} columns (max {MAX_TABLE_COLUMNS}); truncating gracefully."
-                        ),
-                    )
-                    .with_node(node.id),
-                );
-            }
-            let mut rows = Vec::with_capacity(row_ids.len());
-            for rid in row_ids {
-                rows.push(render_node_recursive(
-                    rctx,
-                    store,
-                    rid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            wrap_table_element(node, &style, col_titles, rows, my_z, rctx.geometry, palette)
-        }
-        "TableRow" => {
-            if node.child_ids.is_empty() {
-                rctx.diagnostics.record(
-                    FyreDiagnostic::warning(
-                        diag_codes::VIEW_CONSTRAINT,
-                        "<TableRow> contains 0 cells; rendering empty row cleanly.",
-                    )
-                    .with_node(node.id),
-                );
-            }
-            let mut cells = Vec::with_capacity(node.child_ids.len());
-            for &cid in &node.child_ids {
-                cells.push(render_node_recursive(
-                    rctx,
-                    store,
-                    cid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            wrap_table_row_element(
-                rctx.tab_id,
-                node,
-                &style,
-                cells,
-                my_z,
-                rctx.geometry,
-                rctx.callbacks,
-                palette,
-            )
-        }
-        "DisclosureGroup" => {
-            let expanded = match &node.control_state {
-                Some(FyreControlState::Checked(b)) => *b,
-                _ => {
-                    SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
-                        || SafeAttributes::explicit_bool(&node.attributes, "expanded", false)
-                }
-            };
-            let mut children = Vec::new();
-            if expanded {
-                for &cid in &node.child_ids {
-                    children.push(render_node_recursive(
-                        rctx,
-                        store,
-                        cid,
-                        is_frozen,
-                        in_lifecycle_template,
-                        z_order,
-                        window,
-                        cx,
-                    ));
-                }
-            }
-            wrap_disclosure_element(
-                rctx.tab_id,
-                node,
-                &style,
-                expanded,
-                children,
-                my_z,
-                rctx.geometry,
-                rctx.callbacks,
-                palette,
-            )
-        }
-        "TabView" => {
-            let selected_key = node
-                .control_state
-                .as_ref()
-                .and_then(FyreControlState::as_selection)
-                .or_else(|| node.attr("selection"))
-                .or_else(|| node.attr("selected"))
-                .unwrap_or("")
-                .to_owned();
-            let mut tab_headers: Vec<(FyreNodeId, String, String, bool)> = Vec::new();
-            let mut active_tab_id: Option<FyreNodeId> = None;
-            let mut tab_idx = 0usize;
-            for &cid in &node.child_ids {
-                let Some(tab_node) = store.get(cid) else { continue };
-                if tab_node.tag != "Tab" {
                     continue;
                 }
-                let idx_str = tab_idx.to_string();
-                let val = tab_node
-                    .attr("value")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| idx_str.clone());
-                let title = tab_node.attr("title").unwrap_or(&val).to_owned();
-                let is_sel = (!selected_key.is_empty()
-                    && (selected_key == val || selected_key == idx_str || selected_key == title))
-                    || (selected_key.is_empty() && tab_idx == 0);
-                if is_sel {
-                    active_tab_id = Some(cid);
-                }
-                tab_headers.push((cid, val, title, is_sel));
-                tab_idx += 1;
-            }
-            let active_body = active_tab_id.map(|active_id| {
-                render_node_recursive(
-                    rctx,
-                    store,
-                    active_id,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                )
-            });
-            wrap_tab_view_element(
-                rctx.tab_id,
-                node,
-                &style,
-                tab_headers,
-                active_body,
-                my_z,
-                rctx.geometry,
-                rctx.callbacks,
-                palette,
-            )
-        }
-        "Modal" | "Dialog" | "Popover" => {
-            let open = SafeAttributes::explicit_bool(&node.attributes, "open", true);
-            if !open {
-                return div().into_any_element();
-            }
-            let mut children = Vec::with_capacity(node.child_ids.len());
-            for &cid in &node.child_ids {
-                children.push(render_node_recursive(
-                    rctx,
-                    store,
-                    cid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            wrap_container_element(
-                node,
-                &style,
-                children,
-                my_z,
-                rctx.geometry,
-                rctx.handles,
-                palette,
-                rctx.reduced_motion,
-                &mut attr_diags,
-            )
-        }
-        _ => {
-            let mut children = Vec::with_capacity(node.child_ids.len());
-            for &cid in &node.child_ids {
-                children.push(render_node_recursive(
-                    rctx,
-                    store,
-                    cid,
-                    is_frozen,
-                    in_lifecycle_template,
-                    z_order,
-                    window,
-                    cx,
-                ));
-            }
-            wrap_container_element(
-                node,
-                &style,
-                children,
-                my_z,
-                rctx.geometry,
-                rctx.handles,
-                palette,
-                rctx.reduced_motion,
-                &mut attr_diags,
-            )
-        }
-    };
 
-    for d in attr_diags {
-        rctx.diagnostics.record(d);
+                // Non-visual lowercase VML 2.1.0 envelope metadata tags (`SPEC.md` §3.4 / VML §2):
+                // never render visually and never trigger FYRE-TAG-001/002. PascalCase `<Link>`
+                // and `<Title>` are NOT matched here and render as full GPUI UI elements.
+                if matches!(
+                    node.tag.as_str(),
+                    "head" | "title" | "meta" | "link" | "style" | "script" | "template"
+                ) {
+                    results.push(div().into_any_element());
+                    continue;
+                }
+
+                if depth >= MAX_GPUI_RENDER_DEPTH {
+                    rctx.diagnostics.record(
+                        FyreDiagnostic::warning(
+                            diag_codes::VIEW_CONSTRAINT,
+                            format!(
+                                "VML nesting depth exceeded GPUI safe render cap ({MAX_GPUI_RENDER_DEPTH}); flattening deeper descendants iteratively."
+                            ),
+                        )
+                        .with_node(node.id),
+                    );
+                    results.push(flatten_deep_subtree_iterative(
+                        rctx,
+                        store,
+                        node.id,
+                        aria_hidden_inherited,
+                    ));
+                    continue;
+                }
+
+                let next_depth = depth + 1;
+                let effective_aria_hidden = aria_hidden_inherited || node.aria.hidden;
+
+                if node.kind == FyreNodeKind::Fragment
+                    || matches!(node.tag.as_str(), "html" | "vml" | "body")
+                {
+                    let visual_children: Vec<FyreNodeId> = node
+                        .child_ids
+                        .iter()
+                        .copied()
+                        .filter(|&cid| {
+                            store.get(cid).is_some_and(|c| {
+                                !matches!(
+                                    c.tag.as_str(),
+                                    "head" | "title" | "meta" | "link" | "style" | "script" | "template"
+                                )
+                            })
+                        })
+                        .collect();
+                    work.push(RenderWork::Assemble(AssembleKind::Fragment {
+                        child_count: visual_children.len(),
+                    }));
+                    for cid in visual_children.into_iter().rev() {
+                        work.push(RenderWork::Visit {
+                            node_id: cid,
+                            aria_hidden_inherited: effective_aria_hidden,
+                            depth: next_depth,
+                        });
+                    }
+                    continue;
+                }
+
+                // 1. Resolve VSS + inline GPUI modifiers.
+                let style = rctx.resolve_style(
+                    node.id,
+                    &node.tag,
+                    &node.resolved_styles,
+                    node.inline_style.as_deref(),
+                    &node.attributes,
+                );
+
+                // 2. Check named `:slotName` references (`FYRE-TAG-003`).
+                for slot_name in style.slot_refs.values() {
+                    if find_template_slot_child(store, node, slot_name).is_none() {
+                        rctx.diagnostics.record(
+                            FyreDiagnostic::warning(
+                                diag_codes::TAG_CONTEXT,
+                                format!(
+                                    "Missing referenced template slot ':{slot_name}' on <{}>.",
+                                    node.tag
+                                ),
+                            )
+                            .with_node(node.id),
+                        );
+                    }
+                }
+
+                // 3. Exact case-sensitive registry lookup (`FYRE-TAG-001` / `FYRE-TAG-002`).
+                let (lookup, has_custom, default_role) = {
+                    let guard =
+                        rctx.registry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let role = guard
+                        .element_spec(&node.tag)
+                        .map(|s| s.default_aria_role.clone())
+                        .unwrap_or_else(|| "generic".to_owned());
+                    (guard.lookup(&node.tag), guard.has_custom_builder(&node.tag), role)
+                };
+
+                match lookup {
+                    TagLookupResult::Unknown => {
+                        rctx.diagnostics.record(
+                            FyreDiagnostic::warning(
+                                diag_codes::TAG_UNKNOWN,
+                                format!(
+                                    "Unregistered VML element <{}>; rendering children transparently.",
+                                    node.tag
+                                ),
+                            )
+                            .with_node(node.id),
+                        );
+                        work.push(RenderWork::Assemble(AssembleKind::TransparentGroup {
+                            child_count: node.child_ids.len(),
+                        }));
+                        for &cid in node.child_ids.iter().rev() {
+                            work.push(RenderWork::Visit {
+                                node_id: cid,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                        continue;
+                    }
+                    TagLookupResult::CasingMismatch { suggestion } => {
+                        rctx.diagnostics.record(
+                            FyreDiagnostic::warning(
+                                diag_codes::TAG_CASING,
+                                format!(
+                                    "Unregistered element <{}>. Did you mean <{suggestion}>?",
+                                    node.tag
+                                ),
+                            )
+                            .with_hint(format!("Did you mean <{suggestion}>?"))
+                            .with_node(node.id),
+                        );
+                        work.push(RenderWork::Assemble(AssembleKind::TransparentGroup {
+                            child_count: node.child_ids.len(),
+                        }));
+                        for &cid in node.child_ids.iter().rev() {
+                            work.push(RenderWork::Visit {
+                                node_id: cid,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                        continue;
+                    }
+                    TagLookupResult::Found => {}
+                }
+
+                // 4. Custom view builder (with `catch_unwind` + `Result` fault isolation -> `FYRE-VIEW-001`).
+                if has_custom {
+                    if !effective_aria_hidden {
+                        record_aria_node(rctx, store, node, &default_role, None);
+                    }
+                    work.push(RenderWork::Assemble(AssembleKind::CustomView {
+                        node_id: node.id,
+                        style: Box::new(style),
+                        child_count: node.child_ids.len(),
+                    }));
+                    for &cid in node.child_ids.iter().rev() {
+                        work.push(RenderWork::Visit {
+                            node_id: cid,
+                            aria_hidden_inherited: effective_aria_hidden,
+                            depth: next_depth,
+                        });
+                    }
+                    continue;
+                }
+
+                // 5. Prepare declarative unidirectional modifier overlays if present on this node.
+                let overlay_ids: Vec<FyreNodeId> = style
+                    .slot_refs
+                    .get("overlay")
+                    .or_else(|| {
+                        style
+                            .slot_refs
+                            .iter()
+                            .find(|(k, _)| k.starts_with("overlay."))
+                            .map(|(_, v)| v)
+                    })
+                    .map(|s| slot_children_ids(store, node, s))
+                    .unwrap_or_default();
+
+                let sheet_ids: Vec<FyreNodeId> = if style.sheet_presented == Some(true) {
+                    style
+                        .slot_refs
+                        .get("sheet")
+                        .or_else(|| {
+                            style
+                                .slot_refs
+                                .iter()
+                                .find(|(k, _)| k.starts_with("sheet."))
+                                .map(|(_, v)| v)
+                        })
+                        .map(|s| slot_children_ids(store, node, s))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let cover_ids: Vec<FyreNodeId> = if style.full_screen_cover_presented == Some(true) {
+                    style
+                        .slot_refs
+                        .get("fullScreenCover")
+                        .or_else(|| {
+                            style
+                                .slot_refs
+                                .iter()
+                                .find(|(k, _)| k.starts_with("fullScreenCover."))
+                                .map(|(_, v)| v)
+                        })
+                        .map(|s| slot_children_ids(store, node, s))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let has_overlays = style.searchable_text.is_some()
+                    || !overlay_ids.is_empty()
+                    || !sheet_ids.is_empty()
+                    || !cover_ids.is_empty();
+
+                if has_overlays {
+                    work.push(RenderWork::Assemble(AssembleKind::DeclarativeOverlays {
+                        node_id: node.id,
+                        style: Box::new(style.clone()),
+                        overlay_count: overlay_ids.len(),
+                        sheet_count: sheet_ids.len(),
+                        cover_count: cover_ids.len(),
+                    }));
+                    for &cid in cover_ids.iter().rev() {
+                        work.push(RenderWork::Visit {
+                            node_id: cid,
+                            aria_hidden_inherited: effective_aria_hidden,
+                            depth: next_depth,
+                        });
+                    }
+                    for &cid in sheet_ids.iter().rev() {
+                        work.push(RenderWork::Visit {
+                            node_id: cid,
+                            aria_hidden_inherited: effective_aria_hidden,
+                            depth: next_depth,
+                        });
+                    }
+                    for &cid in overlay_ids.iter().rev() {
+                        work.push(RenderWork::Visit {
+                            node_id: cid,
+                            aria_hidden_inherited: effective_aria_hidden,
+                            depth: next_depth,
+                        });
+                    }
+                }
+
+                // 6. Render built-in GPUI element (`57` exact PascalCase tags).
+                *z_order += 1;
+                let my_z = *z_order;
+                let needs_leaf_text = matches!(
+                    node.tag.as_str(),
+                    "Tooltip"
+                        | "Spacer"
+                        | "Divider"
+                        | "Text"
+                        | "Heading"
+                        | "Label"
+                        | "Badge"
+                        | "Button"
+                        | "Link"
+                        | "NavigationLink"
+                        | "Checkbox"
+                        | "Toggle"
+                        | "Switch"
+                        | "Radio"
+                        | "Slider"
+                        | "Stepper"
+                        | "Picker"
+                        | "TextField"
+                        | "SecureField"
+                        | "TextEditor"
+                        | "ProgressView"
+                        | "Gauge"
+                        | "Spinner"
+                );
+                let node_text =
+                    if needs_leaf_text { store.text_content(node.id) } else { String::new() };
+
+                if !effective_aria_hidden && node.tag != "FontFace" {
+                    record_aria_node(
+                        rctx,
+                        store,
+                        node,
+                        &default_role,
+                        needs_leaf_text.then_some(node_text.as_str()),
+                    );
+                }
+
+                let mut attr_diags = Vec::new();
+                let palette = rctx.palette;
+
+                match node.tag.as_str() {
+                    "TableColumn" | "FontFace" => {
+                        results.push(div().into_any_element());
+                    }
+                    "UniformList" => {
+                        let el = render_uniform_list_leaf(rctx, node, store, &style, my_z, is_frozen);
+                        results.push(el);
+                    }
+                    "Tooltip" => {
+                        let tip_text = node
+                            .attr("content")
+                            .or_else(|| node.attr("text"))
+                            .unwrap_or(&node_text)
+                            .to_owned();
+                        work.push(RenderWork::Assemble(AssembleKind::Tooltip {
+                            node_id: node.id,
+                            style: Box::new(style),
+                            tip_text,
+                            my_z,
+                            child_count: node.child_ids.len(),
+                        }));
+                        for &cid in node.child_ids.iter().rev() {
+                            work.push(RenderWork::Visit {
+                                node_id: cid,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                    }
+                    "Spacer" | "Divider" | "Text" | "Heading" | "Label" | "Badge" | "Button"
+                    | "Link" | "NavigationLink" => {
+                        let lifecycle_text = if node.tag == "Text"
+                            && in_lifecycle_template
+                            && let Some(ctx_key) = node.attr("context")
+                            && let Some(sess) = rctx.session_ref
+                        {
+                            Some(sess.resolve_lifecycle_context(ctx_key, &node_text))
+                        } else {
+                            None
+                        };
+                        let el = render_text_and_action_leaf(
+                            rctx.tab_id,
+                            node,
+                            &style,
+                            &node_text,
+                            lifecycle_text,
+                            my_z,
+                            rctx.geometry,
+                            rctx.handles,
+                            rctx.callbacks,
+                            palette,
+                            in_lifecycle_template,
+                            &mut attr_diags,
+                            window,
+                            cx,
+                        );
+                        results.push(el);
+                    }
+                    "Checkbox" | "Toggle" | "Switch" | "Radio" | "Slider" | "Stepper"
+                    | "Picker" | "TextField" | "SecureField" | "TextEditor" => {
+                        let el = render_form_control_leaf(
+                            rctx.tab_id,
+                            node,
+                            store,
+                            &style,
+                            &node_text,
+                            my_z,
+                            rctx.geometry,
+                            rctx.handles,
+                            rctx.callbacks,
+                            palette,
+                            &mut attr_diags,
+                            window,
+                            cx,
+                        );
+                        results.push(el);
+                    }
+                    "ProgressView" | "Gauge" | "Spinner" | "Canvas" | "Rectangle"
+                    | "RoundedRectangle" | "Circle" | "Capsule" | "Image" | "Svg" => {
+                        let el = render_media_and_shape_leaf(
+                            node,
+                            &style,
+                            &node_text,
+                            my_z,
+                            rctx.geometry,
+                            rctx.image_loader,
+                            palette,
+                            rctx.reduced_motion,
+                            &mut attr_diags,
+                        );
+                        results.push(el);
+                    }
+                    "AsyncImage" => {
+                        let raw_src = node.attr("src").unwrap_or("");
+                        let phase = rctx.image_loader.resolve_phase_nonblocking(
+                            node.id,
+                            raw_src,
+                            &mut attr_diags,
+                            None,
+                        );
+                        let slot_name = match node.attr("phase") {
+                            Some("empty") => "phase.empty",
+                            Some("success") => "phase.success",
+                            Some("failure") => "phase.failure",
+                            _ => match &phase {
+                                AsyncImagePhase::Empty => "phase.empty",
+                                AsyncImagePhase::Success(_) => "phase.success",
+                                AsyncImagePhase::Failure(_) => "phase.failure",
+                            },
+                        };
+                        let has_real_pixels =
+                            matches!(&phase, AsyncImagePhase::Success(e) if e.gpui_image.is_some());
+                        if let Some(slot_cid) = find_template_slot_child(store, node, slot_name) {
+                            let ids: Vec<FyreNodeId> = store
+                                .get(slot_cid)
+                                .filter(|s| s.tag == "template")
+                                .map_or_else(|| vec![slot_cid], |s| s.child_ids.clone());
+                            let leading_img = (has_real_pixels && slot_name == "phase.success")
+                                .then(|| render_async_image_fallback(node, &style, phase, palette));
+                            work.push(RenderWork::Assemble(AssembleKind::AsyncImage {
+                                leading_img,
+                                child_count: ids.len(),
+                            }));
+                            for cid in ids.into_iter().rev() {
+                                work.push(RenderWork::Visit {
+                                    node_id: cid,
+                                    aria_hidden_inherited: effective_aria_hidden,
+                                    depth: next_depth,
+                                });
+                            }
+                        } else {
+                            results.push(render_async_image_fallback(node, &style, phase, palette));
+                        }
+                    }
+                    "Table" => {
+                        let mut col_titles = Vec::new();
+                        let mut row_ids = Vec::new();
+                        let mut total_cols = 0usize;
+                        for &cid in &node.child_ids {
+                            if let Some(c) = store.get(cid) {
+                                if c.tag == "TableColumn" {
+                                    total_cols += 1;
+                                    if col_titles.len() < MAX_TABLE_COLUMNS {
+                                        let title = c
+                                            .attr("title")
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| store.text_content(cid));
+                                        col_titles.push(title);
+                                    }
+                                } else if c.tag == "TableRow" {
+                                    row_ids.push(cid);
+                                }
+                            }
+                        }
+                        if total_cols > MAX_TABLE_COLUMNS {
+                            rctx.diagnostics.record(
+                                FyreDiagnostic::warning(
+                                    diag_codes::VIEW_CONSTRAINT,
+                                    format!(
+                                        "<Table> has {total_cols} columns (max {MAX_TABLE_COLUMNS}); truncating gracefully."
+                                    ),
+                                )
+                                .with_node(node.id),
+                            );
+                        }
+                        work.push(RenderWork::Assemble(AssembleKind::Table {
+                            node_id: node.id,
+                            style: Box::new(style),
+                            col_titles,
+                            my_z,
+                            child_count: row_ids.len(),
+                        }));
+                        for rid in row_ids.into_iter().rev() {
+                            work.push(RenderWork::Visit {
+                                node_id: rid,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                    }
+                    "TableRow" => {
+                        if node.child_ids.is_empty() {
+                            rctx.diagnostics.record(
+                                FyreDiagnostic::warning(
+                                    diag_codes::VIEW_CONSTRAINT,
+                                    "<TableRow> contains 0 cells; rendering empty row cleanly.",
+                                )
+                                .with_node(node.id),
+                            );
+                        }
+                        work.push(RenderWork::Assemble(AssembleKind::TableRow {
+                            node_id: node.id,
+                            style: Box::new(style),
+                            my_z,
+                            child_count: node.child_ids.len(),
+                        }));
+                        for &cid in node.child_ids.iter().rev() {
+                            work.push(RenderWork::Visit {
+                                node_id: cid,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                    }
+                    "DisclosureGroup" => {
+                        let expanded = match &node.control_state {
+                            Some(FyreControlState::Checked(b)) => *b,
+                            _ => {
+                                node.aria.expanded.unwrap_or_else(|| {
+                                    SafeAttributes::explicit_bool(
+                                        &node.attributes,
+                                        "isExpanded",
+                                        false,
+                                    ) || SafeAttributes::explicit_bool(
+                                        &node.attributes,
+                                        "expanded",
+                                        false,
+                                    )
+                                })
+                            }
+                        };
+                        let child_count = if expanded { node.child_ids.len() } else { 0 };
+                        work.push(RenderWork::Assemble(AssembleKind::DisclosureGroup {
+                            node_id: node.id,
+                            style: Box::new(style),
+                            expanded,
+                            my_z,
+                            child_count,
+                        }));
+                        if expanded {
+                            for &cid in node.child_ids.iter().rev() {
+                                work.push(RenderWork::Visit {
+                                    node_id: cid,
+                                    aria_hidden_inherited: effective_aria_hidden,
+                                    depth: next_depth,
+                                });
+                            }
+                        }
+                    }
+                    "TabView" => {
+                        let selected_key = node
+                            .control_state
+                            .as_ref()
+                            .and_then(FyreControlState::as_selection)
+                            .or_else(|| node.attr("selection"))
+                            .or_else(|| node.attr("selected"))
+                            .unwrap_or("")
+                            .to_owned();
+                        let mut tab_headers: Vec<(FyreNodeId, String, String, bool)> = Vec::new();
+                        let mut active_tab_id: Option<FyreNodeId> = None;
+                        let mut tab_idx = 0usize;
+                        for &cid in &node.child_ids {
+                            let Some(tab_node) = store.get(cid) else { continue };
+                            if tab_node.tag != "Tab" {
+                                continue;
+                            }
+                            let idx_str = tab_idx.to_string();
+                            let val = tab_node
+                                .attr("value")
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| idx_str.clone());
+                            let title = tab_node.attr("title").unwrap_or(&val).to_owned();
+                            let is_sel = tab_node.aria.selected == Some(true)
+                                || (!selected_key.is_empty()
+                                    && (selected_key == val
+                                        || selected_key == idx_str
+                                        || selected_key == title))
+                                || (selected_key.is_empty() && tab_idx == 0);
+                            if is_sel {
+                                active_tab_id = Some(cid);
+                            }
+                            tab_headers.push((cid, val, title, is_sel));
+                            tab_idx += 1;
+                        }
+                        work.push(RenderWork::Assemble(AssembleKind::TabView {
+                            node_id: node.id,
+                            style: Box::new(style),
+                            tab_headers,
+                            has_active_body: active_tab_id.is_some(),
+                            my_z,
+                        }));
+                        if let Some(active_id) = active_tab_id {
+                            work.push(RenderWork::Visit {
+                                node_id: active_id,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                    }
+                    "Modal" | "Dialog" | "Popover" => {
+                        let open = SafeAttributes::explicit_bool(&node.attributes, "open", true);
+                        if !open {
+                            results.push(div().into_any_element());
+                        } else {
+                            work.push(RenderWork::Assemble(AssembleKind::Container {
+                                node_id: node.id,
+                                style: Box::new(style),
+                                my_z,
+                                child_count: node.child_ids.len(),
+                            }));
+                            for &cid in node.child_ids.iter().rev() {
+                                work.push(RenderWork::Visit {
+                                    node_id: cid,
+                                    aria_hidden_inherited: effective_aria_hidden,
+                                    depth: next_depth,
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        work.push(RenderWork::Assemble(AssembleKind::Container {
+                            node_id: node.id,
+                            style: Box::new(style),
+                            my_z,
+                            child_count: node.child_ids.len(),
+                        }));
+                        for &cid in node.child_ids.iter().rev() {
+                            work.push(RenderWork::Visit {
+                                node_id: cid,
+                                aria_hidden_inherited: effective_aria_hidden,
+                                depth: next_depth,
+                            });
+                        }
+                    }
+                }
+
+                for d in attr_diags {
+                    rctx.diagnostics.record(d);
+                }
+            }
+            RenderWork::Assemble(kind) => {
+                let palette = rctx.palette;
+                let assembled = match kind {
+                    AssembleKind::Fragment { child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let children = results.split_off(start);
+                        let mut container = div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
+                            .min_h_0()
+                            .min_w_0();
+                        for ch in children {
+                            container = container.child(ch);
+                        }
+                        container.into_any_element()
+                    }
+                    AssembleKind::TransparentGroup { child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let children = results.split_off(start);
+                        let mut group = div().flex().flex_col();
+                        for ch in children {
+                            group = group.child(ch);
+                        }
+                        group.into_any_element()
+                    }
+                    AssembleKind::CustomView { node_id, style, child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let rendered_children = results.split_off(start);
+                        if let Some(node) = store.get(node_id) {
+                            let custom_res = {
+                                let guard = rctx
+                                    .registry
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let ctx = CustomViewContext {
+                                    node,
+                                    store,
+                                    style: &style,
+                                    children: rendered_children,
+                                };
+                                guard.render_custom_view(&node.tag, &ctx, window, cx)
+                            };
+                            match custom_res {
+                                Some(Ok(el)) => el,
+                                Some(Err(diag)) => {
+                                    rctx.diagnostics.record(diag);
+                                    div().into_any_element()
+                                }
+                                None => div().into_any_element(),
+                            }
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
+                    AssembleKind::Tooltip { node_id, style, tip_text, my_z, child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let children = results.split_off(start);
+                        let mut el = div().flex().flex_row().items_center().gap(px(4.0));
+                        if children.is_empty() {
+                            el = el
+                                .text_size(px(12.0))
+                                .text_color(palette.text_muted)
+                                .child(tip_text.clone());
+                        } else {
+                            for ch in children {
+                                el = el.child(ch);
+                            }
+                        }
+                        el = style.apply_to_div(el);
+                        let stateful = el
+                            .id(ElementId::Name(format!("fyre-tooltip-{}", node_id.0).into()))
+                            .tooltip(move |_w, cx| {
+                                let view: AnyView = cx
+                                    .new(|_cx| FyreTooltipView {
+                                        text: tip_text.clone(),
+                                        palette,
+                                    })
+                                    .into();
+                                view
+                            });
+                        attach_geometry_probe_to(
+                            stateful,
+                            node_id,
+                            my_z,
+                            None,
+                            Arc::clone(rctx.geometry),
+                        )
+                        .into_any_element()
+                    }
+                    AssembleKind::AsyncImage { leading_img, child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let mut slot_children = results.split_off(start);
+                        if let Some(img_el) = leading_img {
+                            let mut all = Vec::with_capacity(slot_children.len() + 1);
+                            all.push(img_el);
+                            all.append(&mut slot_children);
+                            wrap_plain_children(all)
+                        } else {
+                            wrap_plain_children(slot_children)
+                        }
+                    }
+                    AssembleKind::Table { node_id, style, col_titles, my_z, child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let rows = results.split_off(start);
+                        if let Some(node) = store.get(node_id) {
+                            wrap_table_element(
+                                node,
+                                &style,
+                                col_titles,
+                                rows,
+                                my_z,
+                                rctx.geometry,
+                                palette,
+                            )
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
+                    AssembleKind::TableRow { node_id, style, my_z, child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let cells = results.split_off(start);
+                        if let Some(node) = store.get(node_id) {
+                            wrap_table_row_element(
+                                rctx.tab_id,
+                                node,
+                                &style,
+                                cells,
+                                my_z,
+                                rctx.geometry,
+                                rctx.callbacks,
+                                palette,
+                            )
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
+                    AssembleKind::DisclosureGroup {
+                        node_id,
+                        style,
+                        expanded,
+                        my_z,
+                        child_count,
+                    } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let children = results.split_off(start);
+                        if let Some(node) = store.get(node_id) {
+                            wrap_disclosure_element(
+                                rctx.tab_id,
+                                node,
+                                &style,
+                                expanded,
+                                children,
+                                my_z,
+                                rctx.geometry,
+                                rctx.callbacks,
+                                palette,
+                            )
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
+                    AssembleKind::TabView {
+                        node_id,
+                        style,
+                        tab_headers,
+                        has_active_body,
+                        my_z,
+                    } => {
+                        let active_body = if has_active_body { results.pop() } else { None };
+                        if let Some(node) = store.get(node_id) {
+                            wrap_tab_view_element(
+                                rctx.tab_id,
+                                node,
+                                &style,
+                                tab_headers,
+                                active_body,
+                                my_z,
+                                rctx.geometry,
+                                rctx.callbacks,
+                                palette,
+                            )
+                        } else {
+                            div().into_any_element()
+                        }
+                    }
+                    AssembleKind::Container { node_id, style, my_z, child_count } => {
+                        let start = results.len().saturating_sub(child_count);
+                        let children = results.split_off(start);
+                        let mut attr_diags = Vec::new();
+                        let el = if let Some(node) = store.get(node_id) {
+                            wrap_container_element(
+                                node,
+                                &style,
+                                children,
+                                my_z,
+                                rctx.geometry,
+                                rctx.handles,
+                                palette,
+                                rctx.reduced_motion,
+                                &mut attr_diags,
+                            )
+                        } else {
+                            div().into_any_element()
+                        };
+                        for d in attr_diags {
+                            rctx.diagnostics.record(d);
+                        }
+                        el
+                    }
+                    AssembleKind::DeclarativeOverlays {
+                        node_id,
+                        style,
+                        overlay_count,
+                        sheet_count,
+                        cover_count,
+                    } => {
+                        let cover_start = results.len().saturating_sub(cover_count);
+                        let cover_children = results.split_off(cover_start);
+                        let sheet_start = results.len().saturating_sub(sheet_count);
+                        let sheet_children = results.split_off(sheet_start);
+                        let ov_start = results.len().saturating_sub(overlay_count);
+                        let overlay_children = results.split_off(ov_start);
+                        let base = results.pop().unwrap_or_else(|| div().into_any_element());
+                        if let Some(node) = store.get(node_id) {
+                            assemble_declarative_modifier_overlays(
+                                rctx,
+                                node,
+                                &style,
+                                base,
+                                overlay_children,
+                                sheet_children,
+                                cover_children,
+                                window,
+                                cx,
+                            )
+                        } else {
+                            base
+                        }
+                    }
+                };
+                results.push(assembled);
+            }
+        }
     }
 
-    // 6. Wire declarative modifier overlays (`.searchable`, `.overlay`, `.sheet`, `.fullScreenCover`).
-    apply_declarative_modifier_overlays(
-        rctx,
-        store,
-        node,
-        &style,
-        base_rendered,
-        is_frozen,
-        in_lifecycle_template,
-        z_order,
-        window,
-        cx,
-    )
+    results.pop().unwrap_or_else(|| div().into_any_element())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_declarative_modifier_overlays(
+fn assemble_declarative_modifier_overlays(
     rctx: &mut RenderCtx<'_>,
-    store: &FyreNodeStore,
     node: &FyreNode,
     style: &GpuiResolvedStyle,
     mut base: AnyElement,
-    is_frozen: bool,
-    in_lifecycle_template: bool,
-    z_order: &mut i64,
+    overlay_children: Vec<AnyElement>,
+    sheet_children: Vec<AnyElement>,
+    cover_children: Vec<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1569,22 +2264,19 @@ fn apply_declarative_modifier_overlays(
     let tab_id = rctx.tab_id;
     let nid = node.id;
 
-    // `.searchable($query)` -> prepends a real interactive search bar wired to `$query`.
-    if let Some(binding_attr) = style
-        .bindings
-        .get("searchable")
-        .or_else(|| style.bindings.iter().find(|(k, _)| k.starts_with("searchable.")).map(|(_, v)| v))
-        .cloned()
-    {
-        let current_q = node.attr(&binding_attr).unwrap_or("");
+    // 1. Strict unidirectional `.searchable(text: attr(query, ""))` -> emits `CustomEvent("input")`!
+    if let Some(ref current_q) = style.searchable_text {
+        let prompt = style
+            .searchable_prompt
+            .clone()
+            .unwrap_or_else(|| "Search...".to_owned());
         let (st_arc, fh) = rctx.handles.searchable_input(nid, current_q, cx);
         let on_in = Arc::clone(&rctx.callbacks.on_input);
-        let attr_name = binding_attr;
         let search_bar = render_interactive_text_input(
             ElementId::Name(format!("fyre-search-{}", nid.0).into()),
             st_arc,
             fh,
-            "Search...".to_owned(),
+            prompt,
             false,
             false,
             node.is_disabled(),
@@ -1599,11 +2291,9 @@ fn apply_declarative_modifier_overlays(
                 detail.push('}');
                 on_in(
                     tab_id,
-                    FyreInputEvent::AttributeMutation {
+                    FyreInputEvent::CustomEvent {
                         node_id: nid,
-                        name: attr_name.clone(),
-                        value: Some(val),
-                        event_name: format!("{attr_name}Changed"),
+                        name: "input".to_owned(),
                         detail_json: Some(detail),
                     },
                     w,
@@ -1623,24 +2313,9 @@ fn apply_declarative_modifier_overlays(
             .into_any_element();
     }
 
-    // `.overlay(:slot)` -> layers the referenced `<template name="...">` child over `base`.
-    if let Some(slot_name) = style
-        .slot_refs
-        .get("overlay")
-        .or_else(|| style.slot_refs.iter().find(|(k, _)| k.starts_with("overlay.")).map(|(_, v)| v))
-        .cloned()
-        && let Some(slot_cid) = find_template_slot_child(store, node, &slot_name)
-    {
-        let overlay_el = render_template_slot_children(
-            rctx,
-            store,
-            slot_cid,
-            is_frozen,
-            in_lifecycle_template,
-            z_order,
-            window,
-            cx,
-        );
+    // 2. `.overlay(:slot)` -> layers `<template name="...">` children over `base`.
+    if !overlay_children.is_empty() {
+        let overlay_el = wrap_plain_children(overlay_children);
         base = div()
             .relative()
             .child(base)
@@ -1648,139 +2323,94 @@ fn apply_declarative_modifier_overlays(
             .into_any_element();
     }
 
-    // `.sheet(isPresented: $open, content: :slot)` & `.fullScreenCover(...)`
-    for (mod_name, is_cover) in [("sheet", false), ("fullScreenCover", true)] {
-        let binding_opt = style
-            .bindings
-            .get(mod_name)
-            .or_else(|| {
-                style
-                    .bindings
-                    .iter()
-                    .find(|(k, _)| k.starts_with(&format!("{mod_name}.")))
-                    .map(|(_, v)| v)
+    // 3. Strict unidirectional `.sheet(isPresented: attr(...), content: :slot)` -> emits `CustomEvent("dismiss")`!
+    if !sheet_children.is_empty() {
+        let content = wrap_plain_children(sheet_children);
+        let on_in = Arc::clone(&rctx.callbacks.on_input);
+        let close_btn = div()
+            .id(ElementId::Name(format!("fyre-mod-sheet-close-{}", nid.0).into()))
+            .px(px(10.0))
+            .py(px(4.0))
+            .bg(palette.accent)
+            .text_color(palette.accent_text)
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .on_click(move |_, w, cx| {
+                on_in(
+                    tab_id,
+                    FyreInputEvent::CustomEvent {
+                        node_id: nid,
+                        name: "dismiss".to_owned(),
+                        detail_json: Some("{\"presentation\":\"sheet\"}".to_owned()),
+                    },
+                    w,
+                    cx,
+                );
             })
-            .cloned();
-        let slot_opt = style
-            .slot_refs
-            .get(mod_name)
-            .or_else(|| {
-                style
-                    .slot_refs
-                    .iter()
-                    .find(|(k, _)| k.starts_with(&format!("{mod_name}.")))
-                    .map(|(_, v)| v)
-            })
-            .cloned();
-        if let (Some(bind_attr), Some(slot_name)) = (binding_opt, slot_opt)
-            && SafeAttributes::explicit_bool(&node.attributes, &bind_attr, false)
-            && let Some(slot_cid) = find_template_slot_child(store, node, &slot_name)
-        {
-            let content = render_template_slot_children(
-                rctx,
-                store,
-                slot_cid,
-                is_frozen,
-                in_lifecycle_template,
-                z_order,
-                window,
-                cx,
-            );
-            let on_in = Arc::clone(&rctx.callbacks.on_input);
-            let dismiss_attr = bind_attr;
-            let close_btn = div()
-                .id(ElementId::Name(format!("fyre-mod-{mod_name}-close-{}", nid.0).into()))
-                .px(px(10.0))
-                .py(px(4.0))
-                .bg(palette.accent)
-                .text_color(palette.accent_text)
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .on_click(move |_, w, cx| {
-                    on_in(
-                        tab_id,
-                        FyreInputEvent::AttributeMutation {
-                            node_id: nid,
-                            name: dismiss_attr.clone(),
-                            value: Some("false".to_owned()),
-                            event_name: format!("{dismiss_attr}Changed"),
-                            detail_json: Some("{\"value\":false}".to_owned()),
-                        },
-                        w,
-                        cx,
-                    );
-                })
-                .child(if is_cover { "Close" } else { "Done" });
-            let modal_panel = if is_cover {
+            .child("Done");
+        let modal_panel = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Hsla::from(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.55 }))
+            .child(
                 div()
-                    .absolute()
-                    .inset_0()
                     .flex()
                     .flex_col()
-                    .p(px(20.0))
-                    .gap(px(12.0))
-                    .bg(palette.canvas_bg)
+                    .gap(px(10.0))
+                    .p(px(16.0))
+                    .bg(palette.surface_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .rounded(px(12.0))
+                    .shadow_xl()
                     .child(div().flex().flex_row().justify_end().child(close_btn))
-                    .child(content)
-            } else {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(Hsla::from(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.55 }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(16.0))
-                            .bg(palette.surface_bg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .rounded(px(12.0))
-                            .shadow_xl()
-                            .child(div().flex().flex_row().justify_end().child(close_btn))
-                            .child(content),
-                    )
-            };
-            base = div().relative().child(base).child(modal_panel).into_any_element();
-        }
+                    .child(content),
+            );
+        base = div().relative().child(base).child(modal_panel).into_any_element();
+    }
+
+    // 4. Strict unidirectional `.fullScreenCover(isPresented: attr(...), content: :slot)` -> emits `CustomEvent("dismiss")`!
+    if !cover_children.is_empty() {
+        let content = wrap_plain_children(cover_children);
+        let on_in = Arc::clone(&rctx.callbacks.on_input);
+        let close_btn = div()
+            .id(ElementId::Name(format!("fyre-mod-fullScreenCover-close-{}", nid.0).into()))
+            .px(px(10.0))
+            .py(px(4.0))
+            .bg(palette.accent)
+            .text_color(palette.accent_text)
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .on_click(move |_, w, cx| {
+                on_in(
+                    tab_id,
+                    FyreInputEvent::CustomEvent {
+                        node_id: nid,
+                        name: "dismiss".to_owned(),
+                        detail_json: Some("{\"presentation\":\"fullScreenCover\"}".to_owned()),
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .child("Close");
+        let modal_panel = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .p(px(20.0))
+            .gap(px(12.0))
+            .bg(palette.canvas_bg)
+            .child(div().flex().flex_row().justify_end().child(close_btn))
+            .child(content);
+        base = div().relative().child(base).child(modal_panel).into_any_element();
     }
 
     base
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_template_slot_children(
-    rctx: &mut RenderCtx<'_>,
-    store: &FyreNodeStore,
-    slot_cid: FyreNodeId,
-    is_frozen: bool,
-    in_lifecycle_template: bool,
-    z_order: &mut i64,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let ids: Vec<FyreNodeId> = store
-        .get(slot_cid)
-        .filter(|s| s.tag == "template")
-        .map_or_else(|| vec![slot_cid], |s| s.child_ids.clone());
-    let mut children = Vec::with_capacity(ids.len());
-    for cid in ids {
-        children.push(render_node_recursive(
-            rctx,
-            store,
-            cid,
-            is_frozen,
-            in_lifecycle_template,
-            z_order,
-            window,
-            cx,
-        ));
-    }
-    wrap_plain_children(children)
 }
 
 #[inline(never)]
@@ -1792,45 +2422,100 @@ fn wrap_plain_children(children: Vec<AnyElement>) -> AnyElement {
     wrap.into_any_element()
 }
 
+/// Real `O(visible_rows)` virtualized `<UniformList>` renderer: shares `store.nodes_arc()` in
+/// O(1) and renders ONLY the visible `range` rows inside GPUI's `uniform_list` callback using
+/// the full composable Fyre GPUI node renderer (stacks, icons, badges, buttons, styles, clicks).
 #[inline(never)]
 fn render_uniform_list_leaf(
+    rctx: &mut RenderCtx<'_>,
     node: &FyreNode,
     store: &FyreNodeStore,
     style: &GpuiResolvedStyle,
     my_z: i64,
-    geometry: &Arc<GeometrySnapshot>,
-    palette: GpuiThemePalette,
+    is_frozen: bool,
 ) -> AnyElement {
-    let items: Vec<String> = node
-        .child_ids
-        .iter()
-        .filter_map(|&cid| {
-            let t = store.text_content(cid);
-            (!t.trim().is_empty()).then(|| t.trim().to_owned())
-        })
-        .collect();
-    let count = items.len();
-    let row_bg = palette.surface_alt;
-    let border = palette.border;
-    let text_col = palette.text_primary;
+    let row_ids: Arc<Vec<FyreNodeId>> = Arc::new(
+        node.child_ids
+            .iter()
+            .copied()
+            .filter(|&cid| store.get(cid).is_some_and(|c| c.tag != "template"))
+            .collect(),
+    );
+    let count = row_ids.len();
+    let stats = rctx.handles.uniform_list_stats(node.id);
+    stats.total_rows.store(count, Ordering::Release);
+
+    let nodes_arc = store.nodes_arc();
+    let registry = Arc::clone(rctx.registry);
+    let modifier_parser = Arc::clone(rctx.modifier_parser);
+    let image_loader = Arc::clone(rctx.image_loader);
+    let geometry = Arc::clone(rctx.geometry);
+    let callbacks = rctx.callbacks.clone();
+    let palette = rctx.palette;
+    let reduced_motion = rctx.reduced_motion;
+    let tab_id = rctx.tab_id;
     let height_px = style.h.map_or(220.0, |l| l.to_px_f32()).max(80.0);
+
     let list_el = uniform_list(
         ElementId::Name(format!("fyre-ulist-{}", node.id.0).into()),
         count,
-        move |range, _w, _cx| {
+        move |range, window, cx| {
+            stats.last_rendered_row_count.store(range.len(), Ordering::Release);
+            stats.cumulative_rendered_rows.fetch_add(range.len(), Ordering::AcqRel);
+
+            let shared_store = FyreNodeStore::from_shared_nodes(None, Arc::clone(&nodes_arc));
+            let mut row_handles = GpuiHandleCache::default();
+            let mut row_diags = FyreDiagnosticLog::new();
+            let mut row_aria = FyreAccessibilityTree::new();
+            let mut row_rctx = RenderCtx {
+                tab_id,
+                session_ref: None,
+                accessibility: &mut row_aria,
+                registry: &registry,
+                modifier_parser: &modifier_parser,
+                image_loader: &image_loader,
+                diagnostics: &mut row_diags,
+                geometry: &geometry,
+                handles: &mut row_handles,
+                callbacks: &callbacks,
+                palette,
+                reduced_motion,
+            };
+
             range
                 .map(|ix| {
-                    let label = items.get(ix).cloned().unwrap_or_default();
-                    div()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .mb(px(4.0))
-                        .bg(row_bg)
-                        .border_1()
-                        .border_color(border)
-                        .rounded(px(6.0))
-                        .text_color(text_col)
-                        .child(label)
+                    let Some(&row_id) = row_ids.get(ix) else {
+                        return div().w_full().into_any_element();
+                    };
+                    let mut row_z = my_z + 1 + (ix as i64);
+                    let rendered = render_subtree_iterative(
+                        &mut row_rctx,
+                        &shared_store,
+                        row_id,
+                        is_frozen,
+                        false,
+                        &mut row_z,
+                        window,
+                        cx,
+                    );
+                    let is_bare_text = shared_store
+                        .get(row_id)
+                        .is_some_and(|n| n.tag == "Text" || n.kind == FyreNodeKind::Text);
+                    if is_bare_text {
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .mb(px(4.0))
+                            .bg(palette.surface_alt)
+                            .border_1()
+                            .border_color(palette.border)
+                            .rounded(px(6.0))
+                            .child(rendered)
+                            .into_any_element()
+                    } else {
+                        div().w_full().pb(px(4.0)).child(rendered).into_any_element()
+                    }
                 })
                 .collect()
         },
@@ -1839,7 +2524,8 @@ fn render_uniform_list_leaf(
     .w_full();
     let mut wrap = div().flex().flex_col().w_full().min_w_0();
     wrap = style.apply_to_div(wrap).child(list_el);
-    attach_geometry_probe_to(wrap, node.id, my_z, None, Arc::clone(geometry)).into_any_element()
+    attach_geometry_probe_to(wrap, node.id, my_z, None, Arc::clone(rctx.geometry))
+        .into_any_element()
 }
 
 #[inline(never)]
@@ -1973,6 +2659,7 @@ fn wrap_disclosure_element(
                     FyreInputEvent::EditControl {
                         node_id: nid,
                         state: FyreControlState::Checked(!expanded),
+                        edit_revision: 0,
                     },
                     w,
                     cx,
@@ -2028,6 +2715,7 @@ fn wrap_tab_view_element(
                     FyreInputEvent::EditControl {
                         node_id: nid,
                         state: FyreControlState::single_selection(val.clone()),
+                        edit_revision: 0,
                     },
                     w,
                     cx,
@@ -2653,8 +3341,11 @@ fn render_text_and_action_leaf(
                 "plain" | "ghost" => (gpui::transparent_black(), palette.text_primary),
                 _ => (palette.surface_alt, palette.text_primary),
             };
-            let label =
-                if node_text.is_empty() { "Button".to_owned() } else { node_text.to_owned() };
+            let label = if node_text.is_empty() {
+                node.aria.label.clone().unwrap_or_else(|| "Button".to_owned())
+            } else {
+                node_text.to_owned()
+            };
             let fh = handles.focus_handle(node.id, cx);
             let is_focused = !disabled && fh.is_focused(window);
 
@@ -2706,8 +3397,13 @@ fn render_text_and_action_leaf(
 
             let lifecycle_action =
                 in_lifecycle_template.then(|| node.attr("action").map(str::to_owned)).flatten();
-            let safe_href =
-                SafeAttributes::safe_url(node.id, "href", node.attr("href"), false, attr_diags);
+            let safe_href = SafeAttributes::safe_url_for_context(
+                node.id,
+                "href",
+                node.attr("href"),
+                UrlContext::Link,
+                attr_diags,
+            );
             let custom_click = style.on_click_event.clone();
 
             let on_in_click = Arc::clone(&callbacks.on_input);
@@ -2742,6 +3438,19 @@ fn render_text_and_action_leaf(
                         fire_key(w, cx);
                         cx.stop_propagation();
                     } else {
+                        let mut mod_mask: u32 = 0;
+                        if ev.keystroke.modifiers.shift {
+                            mod_mask |= key_modifiers::SHIFT;
+                        }
+                        if ev.keystroke.modifiers.control {
+                            mod_mask |= key_modifiers::CONTROL;
+                        }
+                        if ev.keystroke.modifiers.alt {
+                            mod_mask |= key_modifiers::ALT;
+                        }
+                        if ev.keystroke.modifiers.platform {
+                            mod_mask |= key_modifiers::META;
+                        }
                         on_in_key(
                             tab_id,
                             FyreInputEvent::Key {
@@ -2749,7 +3458,7 @@ fn render_text_and_action_leaf(
                                 key: ev.keystroke.key.clone(),
                                 code: ev.keystroke.key.clone(),
                                 is_down: true,
-                                modifiers: 0,
+                                modifiers: mod_mask,
                             },
                             w,
                             cx,
@@ -2763,15 +3472,19 @@ fn render_text_and_action_leaf(
         }
         "Link" | "NavigationLink" => {
             let disabled = node.is_disabled();
-            let dest = SafeAttributes::safe_url(
+            let dest = SafeAttributes::safe_url_for_context(
                 node.id,
                 "href",
                 node.attr("href").or_else(|| node.attr("destination")),
-                false,
+                UrlContext::Link,
                 attr_diags,
             );
             let label = if node_text.is_empty() {
-                dest.clone().unwrap_or_else(|| "Link".to_owned())
+                node.aria
+                    .label
+                    .clone()
+                    .or_else(|| dest.clone())
+                    .unwrap_or_else(|| "Link".to_owned())
             } else {
                 node_text.to_owned()
             };
@@ -2879,9 +3592,9 @@ pub struct FyreRootView<H: FyreHost + 'static = LocalVmlMockHost> {
     pub tab_id: FyreTabId,
     pub handles: GpuiHandleCache,
     _window_subscriptions: Vec<Subscription>,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, not(doctest)))]
     pub show_debug_diagnostics: bool,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, not(doctest)))]
     pub highlight_node_id: Option<FyreNodeId>,
 }
 
@@ -2893,9 +3606,9 @@ impl<H: FyreHost + 'static> FyreRootView<H> {
             tab_id,
             handles: GpuiHandleCache::default(),
             _window_subscriptions: Vec::new(),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, not(doctest)))]
             show_debug_diagnostics: false,
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, not(doctest)))]
             highlight_node_id: None,
         }
     }
@@ -2920,9 +3633,11 @@ impl<H: FyreHost + 'static> FyreRootView<H> {
         });
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             let scheme = window_appearance_to_color_scheme(window.appearance());
-            let mut guard =
-                view.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.set_color_scheme(scheme);
+            {
+                let mut guard =
+                    view.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.set_color_scheme(scheme);
+            }
             cx.notify();
         });
         let mut view = Self::new(engine, tab_id);
@@ -2943,7 +3658,7 @@ fn sync_engine_viewport_from_window<H: FyreHost>(
     let h = f64::from(f32::from(vp.height));
     if w > 0.0 && h > 0.0 {
         let mut guard = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refresh_rate_hz = guard.host().client_profile().refresh_rate;
+        let refresh_rate_hz = guard.host().client_profile().refresh_rate.unwrap_or(60);
         guard.set_viewport(
             tab_id,
             fyre_bridge::FyreViewportMetrics {
@@ -2951,6 +3666,17 @@ fn sync_engine_viewport_from_window<H: FyreHost>(
                 height: h,
                 scale_factor: scale,
                 refresh_rate_hz: f64::from(refresh_rate_hz),
+            },
+        );
+        // Push physical clockwise TRBL `FyreCssEnv` (`SPEC.md` v1.2.0) on geometry changes.
+        guard.set_css_env(
+            tab_id,
+            FyreCssEnv {
+                safe_area_top: 0.0,
+                safe_area_right: 0.0,
+                safe_area_bottom: 0.0,
+                safe_area_left: 0.0,
+                keyboard_height: 0.0,
             },
         );
         let mut profile = guard.host().client_profile().clone();
@@ -3034,33 +3760,36 @@ impl<H: FyreHost + Send + 'static> Render for FyreRootView<H> {
         };
 
         let mut root = div().relative().flex().flex_col().size_full().min_h_0().min_w_0();
-        let mut guard = self.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tree = render_tab_tree(
-            &mut *guard,
-            self.tab_id,
-            &mut self.handles,
-            &callbacks,
-            window,
-            cx,
-        );
-        root = root.child(tree);
+        let (tree, side_effects, debug_overlays) = {
+            let mut guard =
+                self.engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tree = render_tab_tree(
+                &mut *guard,
+                self.tab_id,
+                &mut self.handles,
+                &callbacks,
+                window,
+                cx,
+            );
+            let side_effects = guard.take_pending_gpui_side_effects();
 
-        #[cfg(debug_assertions)]
-        if self.show_debug_diagnostics {
-            root = root.child(crate::devtools::FyreDiagnosticsOverlay::render(
-                guard.diagnostics().entries(),
-                true,
-            ));
-        }
-        #[cfg(debug_assertions)]
-        if let Some(hid) = self.highlight_node_id
-            && let Some(session) = guard.session(self.tab_id)
-            && let Some(rect) = session.geometry.layout_box(hid)
-        {
-            let tag = session.store.get(hid).map_or("Node", |n| n.tag.as_str());
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(unused_mut)]
+            let mut debug_overlays: Vec<AnyElement> = Vec::new();
+            #[cfg(all(debug_assertions, not(doctest)))]
+            if self.show_debug_diagnostics {
+                debug_overlays.push(crate::devtools::FyreDiagnosticsOverlay::render(
+                    guard.diagnostics().entries(),
+                    true,
+                ));
+            }
+            #[cfg(all(debug_assertions, not(doctest)))]
+            if let Some(hid) = self.highlight_node_id
+                && let Some(session) = guard.session(self.tab_id)
+                && let Some(rect) = session.geometry.layout_box(hid)
             {
-                root = root.child(crate::devtools::FyreNodeHighlightOverlay::render(
+                let tag = session.store.get(hid).map_or("Node", |n| n.tag.as_str());
+                #[allow(clippy::cast_possible_truncation)]
+                debug_overlays.push(crate::devtools::FyreNodeHighlightOverlay::render(
                     tag,
                     rect.x as f32,
                     rect.y as f32,
@@ -3068,6 +3797,15 @@ impl<H: FyreHost + Send + 'static> Render for FyreRootView<H> {
                     rect.height as f32,
                 ));
             }
+            (tree, side_effects, debug_overlays)
+        };
+        // CRITICAL: `self.engine.lock()` has been released BEFORE flushing fonts & capability
+        // actions onto GPUI's `App` so any re-entrant callback cannot deadlock!
+        side_effects.flush(cx);
+
+        root = root.child(tree);
+        for overlay in debug_overlays {
+            root = root.child(overlay);
         }
         root
     }

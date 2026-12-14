@@ -2,8 +2,15 @@
 //! (`FyreDiagnosticsOverlay`, `FyreNodeHighlightOverlay`) (`SPEC.md` §11.3–§11.4).
 //!
 //! Strictly compiled ONLY under `#[cfg(debug_assertions)]` (gated in `lib.rs`) so ZERO
-//! DevTools server, MCP endpoint, or inspection overlay symbols ever leak into Release binaries!
+//! DevTools server, MCP endpoint, security guard, or inspection overlay symbols ever leak into
+//! Release binaries!
+//!
+//! Hardened via [`fyre_bridge::devtools_guard::DevToolsSecurityGuard`]:
+//! - Loopback-only binding (`127.0.0.1` / `::1`)
+//! - 256-bit OS CSPRNG Bearer token authentication (`401 Unauthorized`)
+//! - Cross-origin `Origin` & DNS-rebinding `Host` rejection (`403 Forbidden`)
 
+use fyre_bridge::devtools_guard::{DevToolsHttpRejection, DevToolsSecurityGuard};
 use fyre_bridge::{
     FyreDevToolsInfo, FyreDevToolsOptions, FyreDiagnostic, FyreDiagnosticSeverity, FyreHost,
     FyreNodeId, FyreTabId, JsonValue, diag_codes, write_json_string,
@@ -15,6 +22,7 @@ use crate::engine::FyreEngine;
 /// Debug-only DevTools & MCP JSON-RPC dispatcher (`SPEC.md` §11.3).
 pub struct DevToolsServer {
     info: Option<FyreDevToolsInfo>,
+    guard: Option<DevToolsSecurityGuard>,
     highlighted_node: Option<FyreNodeId>,
 }
 
@@ -27,17 +35,29 @@ impl Default for DevToolsServer {
 impl DevToolsServer {
     #[must_use]
     pub const fn new() -> Self {
-        Self { info: None, highlighted_node: None }
+        Self { info: None, guard: None, highlighted_node: None }
     }
 
-    /// Starts DevTools & MCP via `crane_mock_host_start_devtools`.
+    /// Validates loopback-only bind via [`DevToolsSecurityGuard`], generates a 256-bit CSPRNG
+    /// Bearer token, and starts DevTools & MCP via `crane_mock_host_start_devtools`.
     pub fn start<H: FyreHost>(
         &mut self,
         engine: &mut FyreEngine<H>,
         options: &FyreDevToolsOptions,
     ) -> Result<FyreDevToolsInfo, FyreDiagnostic> {
+        let mut guard = match DevToolsSecurityGuard::new(&options.host, options.port) {
+            Ok(g) => g,
+            Err(err) => {
+                let diag = err.to_diagnostic();
+                engine.diagnostics_mut().record(diag.clone());
+                return Err(diag);
+            }
+        };
+
         match engine.host_mut().start_devtools(options) {
             Ok(info) => {
+                guard.set_bound_port(info.port);
+                self.guard = Some(guard);
                 self.info = Some(info.clone());
                 Ok(info)
             }
@@ -56,12 +76,37 @@ impl DevToolsServer {
     pub fn stop<H: FyreHost>(&mut self, engine: &mut FyreEngine<H>) {
         engine.host_mut().stop_devtools();
         self.info = None;
+        self.guard = None;
         self.highlighted_node = None;
     }
 
     #[must_use]
     pub const fn info(&self) -> Option<&FyreDevToolsInfo> {
         self.info.as_ref()
+    }
+
+    #[must_use]
+    pub const fn security_guard(&self) -> Option<&DevToolsSecurityGuard> {
+        self.guard.as_ref()
+    }
+
+    #[must_use]
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.guard.as_ref().map(DevToolsSecurityGuard::bearer_token)
+    }
+
+    /// Authorizes an incoming DevTools/MCP HTTP or WebSocket request (`401` on invalid/missing
+    /// 256-bit Bearer token, `403` on cross-origin `Origin` or DNS-rebinding `Host`).
+    pub fn authorize_http_request(
+        &self,
+        authorization_header: Option<&str>,
+        origin_header: Option<&str>,
+        host_header: Option<&str>,
+    ) -> Result<(), DevToolsHttpRejection> {
+        let Some(ref guard) = self.guard else {
+            return Err(DevToolsHttpRejection::Unauthorized);
+        };
+        guard.authorize_request(authorization_header, origin_header, host_header)
     }
 
     #[must_use]
@@ -99,10 +144,11 @@ impl DevToolsServer {
                     .session(tab_id)
                     .ok_or_else(|| format!("No active session for {tab_id}"))?;
                 Ok(format!(
-                    "{{\"tabId\":{},\"nodeCount\":{},\"rootId\":{}}}",
+                    "{{\"tabId\":{},\"nodeCount\":{},\"rootId\":{},\"accessibilityCount\":{}}}",
                     tab_id.0,
                     session.store.len(),
-                    session.store.root_id().map_or(0, |id| id.0)
+                    session.store.root_id().map_or(0, |id| id.0),
+                    session.accessibility.len()
                 ))
             }
             "fyre.getGeometry" => {
@@ -110,12 +156,12 @@ impl DevToolsServer {
                     .session(tab_id)
                     .ok_or_else(|| format!("No active session for {tab_id}"))?;
                 let vp = session.geometry.viewport();
+                let w = finite_or_zero(vp.width);
+                let h = finite_or_zero(vp.height);
+                let s = finite_or_zero(vp.scale_factor);
                 Ok(format!(
-                    "{{\"trackedCount\":{},\"viewport\":{{\"width\":{},\"height\":{},\"scale\":{}}}}}",
+                    "{{\"trackedCount\":{},\"viewport\":{{\"width\":{w},\"height\":{h},\"scale\":{s}}}}}",
                     session.geometry.tracked_count(),
-                    vp.width,
-                    vp.height,
-                    vp.scale_factor
                 ))
             }
             "fyre.getDiagnostics" => {
@@ -174,6 +220,11 @@ impl DevToolsServer {
             other => Err(format!("Unknown MCP tool '{other}'")),
         }
     }
+}
+
+#[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// Debug-only visual diagnostics pill & expandable log drawer (`SPEC.md` §11.3).

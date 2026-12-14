@@ -6,12 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreColorScheme, FyreConnectionState, FyreControlState,
+    FyreClientProfile, FyreColorScheme, FyreConnectionState, FyreControlState, FyreCssEnv,
     FyreDialogKind, FyreDialogResponse, FyreHost, FyreInputEvent, FyreNodeId,
     FyrePresentationHint, FyreRouteResponse, FyreTabId, LocalVmlMockHost, RenderOp,
-    VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE, write_json_string,
+    VSS_GENERIC_MEDIA_TYPE, write_json_string,
 };
-use fyre_gpui::{CAP_CLIPBOARD, FyreAssetSource, FyreEngine, FyreTabSession};
+use fyre_gpui::{
+    CAP_CLIPBOARD, FYRE_DIALECT, FyreAssetSource, FyreEngine, FyreTabSession, VSS_MEDIA_TYPE,
+    gpui_linux_vulkan_profile, gpui_macos_profile, gpui_windows_dx12_profile,
+};
 
 use crate::fixtures::{
     self, ShowcaseState, route_animations, route_benchmark, route_buttons, route_collections,
@@ -122,7 +125,7 @@ impl ShowcaseController {
     /// Boots a complete 16-route GPUI showcase session backed by `crane-mock`.
     #[must_use]
     pub fn new(initial_route: &str, inspector_open: bool) -> Self {
-        let profile = FyreClientProfile::gpui_macos_default();
+        let profile = gpui_macos_profile();
         let mut host = LocalVmlMockHost::new(profile);
         host.register_stylesheet("/styles/tokens.vss", VSS_GENERIC_MEDIA_TYPE, TOKENS_VSS);
         host.register_stylesheet("/styles/gpui.vss", VSS_MEDIA_TYPE, GPUI_VSS);
@@ -230,7 +233,7 @@ impl ShowcaseController {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
-        let refresh = self.engine.host().client_profile().refresh_rate;
+        let refresh = self.engine.host().client_profile().refresh_rate.unwrap_or(60);
         self.engine.set_viewport(
             self.tab_id,
             fyre_bridge::FyreViewportMetrics {
@@ -240,6 +243,7 @@ impl ShowcaseController {
                 refresh_rate_hz: f64::from(refresh),
             },
         );
+        self.engine.set_css_env(self.tab_id, FyreCssEnv::default());
         let mut profile = self.engine.host().client_profile().clone();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let (nw, nh) = (width.round() as u32, height.round() as u32);
@@ -263,9 +267,9 @@ impl ShowcaseController {
     pub fn apply_desktop_preset(&mut self, preset: &str) {
         let current_scheme = self.engine.host().client_profile().color_scheme;
         let mut profile = match preset {
-            "vulkan" => FyreClientProfile::gpui_linux_vulkan(),
-            "dx12" => FyreClientProfile::gpui_windows_dx12(),
-            _ => FyreClientProfile::gpui_macos_default(),
+            "vulkan" => gpui_linux_vulkan_profile(),
+            "dx12" => gpui_windows_dx12_profile(),
+            _ => gpui_macos_profile(),
         };
         profile.color_scheme = current_scheme;
         self.engine.set_client_profile(profile);
@@ -289,8 +293,7 @@ impl ShowcaseController {
         let target_node_id = match &event {
             FyreInputEvent::Activate { node_id }
             | FyreInputEvent::EditControl { node_id, .. }
-            | FyreInputEvent::CustomEvent { node_id, .. }
-            | FyreInputEvent::AttributeMutation { node_id, .. } => Some(*node_id),
+            | FyreInputEvent::CustomEvent { node_id, .. } => Some(*node_id),
             _ => None,
         };
         let element_dom_id = target_node_id.and_then(|nid| {
@@ -350,11 +353,12 @@ impl ShowcaseController {
                 }
             }
 
-            // ---- Route 6 & 9: /forms and /collections (incremental updates — NEVER reload!) ----
-            (FyreInputEvent::EditControl { node_id, state: ctrl }, id) => {
+            // ---- Route 6 & 9: /forms and /collections (incremental unidirectional updates — NEVER reload!) ----
+            (FyreInputEvent::EditControl { node_id, state: ctrl, edit_revision }, id) => {
                 let mut ops: Vec<RenderOp> = vec![RenderOp::SetControlState {
                     node_id: *node_id,
                     state: ctrl.clone(),
+                    acknowledged_edit_revision: *edit_revision,
                 }];
                 let mut radio_selected: Option<&'static str> = None;
                 let mut new_blur_pct: Option<i64> = None;
@@ -418,6 +422,7 @@ impl ShowcaseController {
                                     ops[0] = RenderOp::SetControlState {
                                         node_id: *node_id,
                                         state: FyreControlState::single_selection(i.to_string()),
+                                        acknowledged_edit_revision: *edit_revision,
                                     };
                                 }
                             }
@@ -435,12 +440,14 @@ impl ShowcaseController {
                         ops.push(RenderOp::SetControlState {
                             node_id: high_id,
                             state: FyreControlState::Checked(selected_q == "high"),
+                            acknowledged_edit_revision: 0,
                         });
                     }
                     if let Some(ultra_id) = self.find_node_by_dom_id("form-radio-ultra") {
                         ops.push(RenderOp::SetControlState {
                             node_id: ultra_id,
                             state: FyreControlState::Checked(selected_q == "ultra"),
+                            acknowledged_edit_revision: 0,
                         });
                     }
                     if let Some(lbl_id) = self.find_text_target_node("form-radio-status") {
@@ -837,7 +844,7 @@ impl ShowcaseController {
         let mut payload = String::from("{\"text\":");
         write_json_string(&mut payload, &src);
         payload.push('}');
-        let res = self.engine.invoke_capability(CAP_CLIPBOARD, "writeText", &payload);
+        let res = self.engine.invoke_capability(CAP_CLIPBOARD, "write", &payload);
         if res.is_ok() {
             self.status_banner = Some(format!(
                 "Copied {} ({} bytes) via {CAP_CLIPBOARD}",
@@ -873,8 +880,9 @@ impl ShowcaseController {
                         .values()
                         .filter(|n| {
                             n.kind == fyre_bridge::FyreNodeKind::Element
-                                && n.tag != "body"
-                                && n.tag != "template"
+                                && !fyre_bridge::is_reserved_envelope_tag(&n.tag)
+                                && n.tag != "html"
+                                && n.tag != "vml"
                         })
                         .map(|n| NodeCheckItem {
                             id: n.id,
@@ -968,11 +976,15 @@ fn register_all_showcase_routes(host: &mut LocalVmlMockHost, state: &Arc<Mutex<S
     for path in paths {
         let state_arc = Arc::clone(state);
         let route_key = path.to_owned();
-        host.register_route(path, move |profile: &FyreClientProfile| {
+        host.register_route(path, move |profile: &FyreClientProfile, accept_header: &str| {
             let st = state_arc.lock().map(|s| s.clone()).unwrap_or_default();
-            let accept = profile.accept_header();
-            let vml = render_route_vml(&route_key, &st, profile, &accept);
-            FyreRouteResponse::vml(vml)
+            let effective_accept = if accept_header.is_empty() {
+                profile.accept_header()
+            } else {
+                accept_header.to_owned()
+            };
+            let vml = render_route_vml(&route_key, &st, profile, &effective_accept);
+            FyreRouteResponse::vml_for_dialect(FYRE_DIALECT, vml)
         });
     }
 }

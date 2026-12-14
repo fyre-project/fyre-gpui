@@ -1,9 +1,9 @@
 //! Centralized VML attribute sanitization (`SafeAttributes` -> `FYRE-ATTR-001`) and
-//! complete 13-attribute WAI-ARIA metadata extraction (`SPEC.md` §5.3 & §10.4).
+//! complete 14-attribute WAI-ARIA metadata & accessibility tree (`SPEC.md` §5.3 & §10.4).
 
 use std::collections::BTreeMap;
 
-use fyre_bridge::{FyreDiagnostic, FyreNodeId, diag_codes};
+use fyre_bridge::{FyreDiagnostic, FyreNodeId, UrlContext, diag_codes, sanitize_url};
 
 /// Centralized safe attribute parser emitting `FYRE-ATTR-001` on invalid numbers, negative
 /// extents, inverted ranges, or forbidden URL schemes (`SPEC.md` §5.3).
@@ -132,8 +132,38 @@ impl SafeAttributes {
         (min_v, max_v)
     }
 
-    /// Validates a navigation/link URL (`http`/`https` or relative path); rejects `javascript:`,
-    /// `vbscript:`, `data:`, `file:`, control bytes, backslashes, and path traversal (`FYRE-ATTR-001`).
+    /// Validates a URL strictly via [`fyre_bridge::sanitize_url`] for the given [`UrlContext`],
+    /// emitting `FYRE-ATTR-001` on any disallowed scheme, malformed colon prefix (`:javascript:`),
+    /// protocol-relative URL (`//...`), control/NUL/CRLF byte, backslash, userinfo, or traversal.
+    #[must_use]
+    pub fn safe_url_for_context(
+        node_id: FyreNodeId,
+        attr_name: &str,
+        raw: Option<&str>,
+        context: UrlContext,
+        diags: &mut Vec<FyreDiagnostic>,
+    ) -> Option<String> {
+        let text = raw?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        match sanitize_url(text, context) {
+            Ok(clean) => Some(clean),
+            Err(err) => {
+                diags.push(
+                    FyreDiagnostic::warning(
+                        diag_codes::ATTR_SANITIZED,
+                        format!("Rejected unsafe '{attr_name}' URL: {err}"),
+                    )
+                    .with_node(node_id),
+                );
+                None
+            }
+        }
+    }
+
+    /// Validates a link or media URL strictly via [`fyre_bridge::sanitize_url`].
+    /// When `allow_data_media` is `true`, uses [`UrlContext::Image`]; otherwise [`UrlContext::Link`].
     #[must_use]
     pub fn safe_url(
         node_id: FyreNodeId,
@@ -142,66 +172,69 @@ impl SafeAttributes {
         allow_data_media: bool,
         diags: &mut Vec<FyreDiagnostic>,
     ) -> Option<String> {
-        let text = raw?.trim();
-        if text.is_empty() {
+        let context = if allow_data_media { UrlContext::Image } else { UrlContext::Link };
+        Self::safe_url_for_context(node_id, attr_name, raw, context, diags)
+    }
+
+    /// Validates a bundled GPUI asset resource key (e.g., `"fyre-preview.png"`, `"icons/mark.svg"`)
+    /// strictly without permitting URL schemes (`:`), protocol-relative (`//`), backslashes,
+    /// percent escapes, control chars, or dot-segment traversal (`..`).
+    #[must_use]
+    pub fn safe_bundled_asset_key(
+        node_id: FyreNodeId,
+        attr_name: &str,
+        raw: Option<&str>,
+        diags: &mut Vec<FyreDiagnostic>,
+    ) -> Option<String> {
+        let raw_text = raw?;
+        if raw_text.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            diags.push(
+                FyreDiagnostic::warning(
+                    diag_codes::ATTR_SANITIZED,
+                    format!("Rejected control bytes in bundled asset key '{attr_name}'."),
+                )
+                .with_node(node_id),
+            );
             return None;
         }
-        if text.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\')
-            || text.to_ascii_lowercase().contains("%00")
-            || text.to_ascii_lowercase().contains("%5c")
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let key = trimmed.strip_prefix("asset://").unwrap_or(trimmed);
+        if key.is_empty()
+            || key.starts_with('/')
+            || key.contains(':')
+            || key.contains('\\')
+            || key.contains('%')
+            || key.contains("..")
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
         {
             diags.push(
                 FyreDiagnostic::warning(
                     diag_codes::ATTR_SANITIZED,
-                    format!("Rejected unsafe control/backslash characters in '{attr_name}' URL."),
+                    format!("Rejected unsafe bundled asset key '{trimmed}' on '{attr_name}'."),
                 )
                 .with_node(node_id),
             );
             return None;
         }
-        if has_dot_segment_traversal(text) {
+        if key.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
             diags.push(
                 FyreDiagnostic::warning(
                     diag_codes::ATTR_SANITIZED,
-                    format!("Rejected path-traversal segment in '{attr_name}' URL '{text}'."),
+                    format!("Rejected invalid path segment in bundled asset key '{trimmed}'."),
                 )
                 .with_node(node_id),
             );
             return None;
         }
-
-        if let Some((scheme, rest)) = text.split_once(':') {
-            // Distinguish relative paths without a scheme (e.g., `/vss`, `assets/logo.svg`).
-            let is_scheme = !scheme.is_empty()
-                && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-            if is_scheme {
-                let lower = scheme.to_ascii_lowercase();
-                match lower.as_str() {
-                    "http" | "https" => return Some(text.to_owned()),
-                    "data" if allow_data_media && rest.to_ascii_lowercase().starts_with("image/") => {
-                        return Some(text.to_owned());
-                    }
-                    "data" if allow_data_media && rest.to_ascii_lowercase().starts_with("font/") => {
-                        return Some(text.to_owned());
-                    }
-                    "asset" => return Some(text.to_owned()),
-                    _ => {
-                        diags.push(
-                            FyreDiagnostic::warning(
-                                diag_codes::ATTR_SANITIZED,
-                                format!("Rejected disallowed URL scheme '{lower}:' on '{attr_name}'."),
-                            )
-                            .with_node(node_id),
-                        );
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(text.to_owned())
+        Some(key.to_owned())
     }
 
-    /// Presence boolean semantics (VML 2.0 §3.4): absent / `"false"` / `"0"` => `false`;
+    /// Presence boolean semantics (VML 2.1.0 §3.4): absent / `"false"` / `"0"` => `false`;
     /// `""` / matching attribute name / `"true"` / `"1"` => `true`.
     #[must_use]
     pub fn presence_bool(attrs: &BTreeMap<String, String>, name: &str) -> bool {
@@ -216,7 +249,7 @@ impl SafeAttributes {
         }
     }
 
-    /// Explicit-value boolean semantics (VML 2.0 §3.4): requires explicit `"true"` or `"false"`.
+    /// Explicit-value boolean semantics (VML 2.1.0 §3.4): requires explicit `"true"` or `"false"`.
     #[must_use]
     pub fn explicit_bool(attrs: &BTreeMap<String, String>, name: &str, default: bool) -> bool {
         match attrs.get(name).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -227,22 +260,23 @@ impl SafeAttributes {
     }
 }
 
-fn has_dot_segment_traversal(url: &str) -> bool {
-    let path_part = url
-        .split_once("://")
-        .map_or(url, |(_, rest)| rest.find('/').map_or("", |idx| &rest[idx..]));
-    let without_query = path_part.split(['?', '#']).next().unwrap_or(path_part);
-    without_query
-        .split('/')
-        .any(|seg| seg == ".." || seg == "." || seg.eq_ignore_ascii_case("%2e%2e"))
-}
-
 /// Tri-state `aria-checked` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AriaChecked {
     True,
     False,
     Mixed,
+}
+
+impl AriaChecked {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::True => "true",
+            Self::False => "false",
+            Self::Mixed => "mixed",
+        }
+    }
 }
 
 /// Live-region politeness (`aria-live` / `role="alert"` / `role="status"`).
@@ -254,18 +288,35 @@ pub enum AriaLive {
     Assertive,
 }
 
-/// Complete 13-attribute WAI-ARIA + `aria-live` accessibility metadata (`SPEC.md` §10.4).
+impl AriaLive {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Polite => "polite",
+            Self::Assertive => "assertive",
+        }
+    }
+}
+
+/// Complete 14-attribute standard WAI-ARIA metadata (`role` + 13 `aria-*`, `SPEC.md` §10.4).
+///
+/// Covers strictly standard WAI-ARIA attributes without inventing non-standard aliases:
+/// `role`, `aria-label`, `aria-description`, `aria-hidden`, `aria-level`, `aria-checked`,
+/// `aria-selected`, `aria-expanded`, `aria-disabled`, `aria-valuenow`, `aria-valuemin`,
+/// `aria-valuemax`, `aria-valuetext`, `aria-live` (plus `aria-labelledby` & `aria-describedby`
+/// IDREF resolution).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WaiAriaMetadata {
     /// 1. `role`
     pub role: Option<String>,
     /// 2. `aria-label`
     pub label: Option<String>,
-    /// `aria-labelledby` (IDREF list)
+    /// `aria-labelledby` (IDREF list resolved against sibling/document nodes)
     pub labelled_by: Option<String>,
-    /// 3. `aria-hint` / `aria-description`
+    /// 3. `aria-description`
     pub description: Option<String>,
-    /// `aria-describedby` (IDREF list)
+    /// `aria-describedby` (IDREF list resolved against sibling/document nodes)
     pub described_by: Option<String>,
     /// 4. `aria-hidden`
     pub hidden: bool,
@@ -287,12 +338,12 @@ pub struct WaiAriaMetadata {
     pub value_max: Option<f64>,
     /// 13. `aria-valuetext`
     pub value_text: Option<String>,
-    /// `aria-live` (`role="alert"` -> `Assertive`, `role="status"` -> `Polite`)
+    /// 14. `aria-live` (`role="alert"` -> `Assertive`, `role="status"` -> `Polite`)
     pub live: AriaLive,
 }
 
 impl WaiAriaMetadata {
-    /// Parses all 13 standard WAI-ARIA attributes + `aria-live` from `attrs`.
+    /// Parses all 14 standard WAI-ARIA attributes (`role` + 13 `aria-*`) from `attrs`.
     #[must_use]
     pub fn from_attributes(
         attrs: &BTreeMap<String, String>,
@@ -306,11 +357,7 @@ impl WaiAriaMetadata {
 
         let label = attrs.get("aria-label").cloned().filter(|s| !s.is_empty());
         let labelled_by = attrs.get("aria-labelledby").cloned().filter(|s| !s.is_empty());
-        let description = attrs
-            .get("aria-description")
-            .or_else(|| attrs.get("aria-hint"))
-            .cloned()
-            .filter(|s| !s.is_empty());
+        let description = attrs.get("aria-description").cloned().filter(|s| !s.is_empty());
         let described_by = attrs.get("aria-describedby").cloned().filter(|s| !s.is_empty());
         let hidden = attrs
             .get("aria-hidden")
@@ -362,6 +409,120 @@ impl WaiAriaMetadata {
             value_text,
             live,
         }
+    }
+}
+
+/// Single resolved accessibility semantics entry built during GPUI rendering (`SPEC.md` §10.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FyreAccessibilityNode {
+    pub node_id: FyreNodeId,
+    pub tag_name: String,
+    pub role: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub level: Option<u8>,
+    pub checked: Option<AriaChecked>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub disabled: bool,
+    pub value_now: Option<f64>,
+    pub value_min: Option<f64>,
+    pub value_max: Option<f64>,
+    pub value_text: Option<String>,
+    pub live: AriaLive,
+    pub focusable: bool,
+    pub child_ids: Vec<FyreNodeId>,
+}
+
+/// Live-region screen-reader announcement queued when an `aria-live` node's text changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FyreLiveAnnouncement {
+    pub node_id: FyreNodeId,
+    pub politeness: AriaLive,
+    pub message: String,
+}
+
+/// Resolved accessibility semantics tree synchronized on every GPUI render pass (`SPEC.md` §10.4).
+///
+/// Nodes with `aria-hidden="true"` (and their descendants) are omitted from this tree.
+#[derive(Debug, Clone, Default)]
+pub struct FyreAccessibilityTree {
+    nodes: BTreeMap<FyreNodeId, FyreAccessibilityNode>,
+    live_text_cache: BTreeMap<FyreNodeId, String>,
+    live_announcements: Vec<FyreLiveAnnouncement>,
+}
+
+impl FyreAccessibilityTree {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets the current frame's node map while preserving `live_text_cache` to detect changes.
+    pub fn begin_frame(&mut self) {
+        self.nodes.clear();
+    }
+
+    /// Records a visible (non-`aria-hidden`) node into the active accessibility tree and queues
+    /// a [`FyreLiveAnnouncement`] whenever an `aria-live` (`polite`/`assertive`) region updates.
+    pub fn record_node(&mut self, entry: FyreAccessibilityNode) {
+        if entry.live != AriaLive::Off {
+            let announcement_text = entry
+                .label
+                .clone()
+                .or_else(|| entry.value_text.clone())
+                .or_else(|| entry.description.clone())
+                .unwrap_or_default();
+            if !announcement_text.is_empty() {
+                let changed = self
+                    .live_text_cache
+                    .get(&entry.node_id)
+                    .map(String::as_str)
+                    != Some(announcement_text.as_str());
+                if changed {
+                    self.live_text_cache.insert(entry.node_id, announcement_text.clone());
+                    self.live_announcements.push(FyreLiveAnnouncement {
+                        node_id: entry.node_id,
+                        politeness: entry.live,
+                        message: announcement_text,
+                    });
+                    if self.live_announcements.len() > 64 {
+                        let excess = self.live_announcements.len() - 64;
+                        self.live_announcements.drain(..excess);
+                    }
+                }
+            }
+        }
+        self.nodes.insert(entry.node_id, entry);
+    }
+
+    #[must_use]
+    pub fn get(&self, node_id: FyreNodeId) -> Option<&FyreAccessibilityNode> {
+        self.nodes.get(&node_id)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[must_use]
+    pub fn nodes(&self) -> &BTreeMap<FyreNodeId, FyreAccessibilityNode> {
+        &self.nodes
+    }
+
+    #[must_use]
+    pub fn live_announcements(&self) -> &[FyreLiveAnnouncement] {
+        &self.live_announcements
+    }
+
+    pub fn drain_live_announcements(&mut self) -> Vec<FyreLiveAnnouncement> {
+        std::mem::take(&mut self.live_announcements)
     }
 }
 

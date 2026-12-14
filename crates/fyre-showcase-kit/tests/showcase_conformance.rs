@@ -101,12 +101,12 @@ fn counter_incremental_diff_desktop_native_accept_and_source_inspector_copy() {
     // 2. `/desktop-native` live RFC 9110 Accept negotiation across Metal / Vulkan / DX12 & Dark/Light!
     ctrl.navigate("/desktop-native");
     let hist_before = ctrl.session().unwrap().navigation.entries().len();
-    assert_eq!(ctrl.engine.host().client_profile().gpu, FyreGpuBackend::Metal);
+    assert_eq!(ctrl.engine.host().client_profile().gpu, Some(FyreGpuBackend::Metal));
     ctrl.apply_desktop_preset("vulkan");
-    assert_eq!(ctrl.engine.host().client_profile().gpu, FyreGpuBackend::Vulkan);
+    assert_eq!(ctrl.engine.host().client_profile().gpu, Some(FyreGpuBackend::Vulkan));
     assert!(ctrl.current_vml_source().contains("gpu=vulkan"));
     ctrl.apply_desktop_preset("dx12");
-    assert_eq!(ctrl.engine.host().client_profile().gpu, FyreGpuBackend::Dx12);
+    assert_eq!(ctrl.engine.host().client_profile().gpu, Some(FyreGpuBackend::Dx12));
     assert!(ctrl.current_vml_source().contains("gpu=dx12"));
     ctrl.toggle_color_scheme();
     assert_eq!(ctrl.engine.host().client_profile().color_scheme, FyreColorScheme::Light);

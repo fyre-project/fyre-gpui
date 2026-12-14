@@ -1,35 +1,42 @@
-//! Layer-2 Conformance Test Suite for `fyre-gpui` (`SPEC.md` §3–§11, §12.4).
+//! Layer-2 Conformance Test Suite for `fyre-gpui` (`SPEC.md` v1.2.0 §3–§11, §12.4).
 //!
 //! Covers:
-//! - Boot-time immutable `DialectManifest` + custom element/modifier/function/capability registration
+//! - Boot-time immutable `DialectManifest` + custom element/modifier/function registration
+//! - Dynamic post-boot capability registration/unregistration (`SPEC.md` §3.5)
 //! - `register_throwing_view` panic & Result fault isolation (`FYRE-VIEW-001`)
 //! - LIFO `register_modifier` override & `modifier_generation` 512-entry LRU invalidation
-//! - Exact-case tag lookup (`FYRE-TAG-001/002/003`), `$binding` `AttributeMutation`, `CustomEvent` JSON (`FYRE-EVT-001`)
+//! - Exact-case tag lookup (`FYRE-TAG-001/002/003`), strict unidirectional `EditControl` + one-way `attr()`, `CustomEvent` JSON (`FYRE-EVT-001`)
 //! - Layer-2 capability & native-function C ABI hooks (`fyre.clipboard`, `fyre.filePicker`, `fyre.share`)
-//! - 2,000-depth `FyreNodeStore` apply/export/clear safety, DAG rejection, `sequence == 0`, `u64::MAX -> 1`, gap `FYRE-BRIDGE-001`
-//! - Adversarial `GpuiModifierParser` & `SafeAttributes` fuzz matrix (`FYRE-MOD-001..004`, `FYRE-ATTR-001`, VSS §11)
-//! - Navigation (`go_history ±1024`, `sheet` vs `fullScreenCover`, 16-entry frozen snapshot LRU + `FYRE-EVT-002`, FIFO dialogs, deep links, 64 KiB restorable state, PWA reachability)
-//! - Media & Fonts (`FyreFontRegistry` 16 MiB cap, WOFF/WOFF2 -> `FYRE-FONT-002`, CSS Fonts L4 match; `FyreImageLoader` 4,096px clamp)
-//! - All 13 WAI-ARIA attributes + debug-only `DevToolsServer` MCP tools
-//! - Real `#[gpui::test]` headless GPUI `TestAppContext` window render + live `GeometrySnapshot` pixel bounds!
+//! - Real `filePicker` shared state persistence, forbidden `"list"` rejection, strict `sanitize_url`
+//! - 2,000-depth `FyreNodeStore` & headless GPUI iterative rendering without stack overflow
+//! - Real `<UniformList>` 10,000-row O(visible_rows) GPUI virtualization with rich child elements
+//! - Adversarial `GpuiModifierParser` (UTF-8 escapes, recursion caps, VSS §11) & `SafeAttributes`
+//! - Navigation (`go_history ±1024`, `sheet` vs `fullScreenCover`, 16-entry frozen snapshot LRU, FIFO dialogs, deep links, 64 KiB restorable state, PWA reachability)
+//! - Media & Fonts (`FyreFontRegistry` 16 MiB cap, WOFF2 -> `FYRE-FONT-002`, immediate raw byte release, extension allowlist; `FyreImageLoader` pre-decode 4,096px bomb rejection)
+//! - All 14 standard WAI-ARIA attributes (`role` + 13 `aria-*`) wired into `FyreAccessibilityTree`
+//! - Debug-only `DevToolsServer` (`127.0.0.1` loopback, 256-bit Bearer `401`, cross-origin `403`, MCP tools)
+//! - Lock-free GPUI side-effect flushing (mutex released before `App` callbacks)
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreControlState, FyreDevToolsOptions, FyreDialogKind,
-    FyreDialogResponse, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle,
-    FyreInputEvent, FyreInteractionStates, FyreMemoryPressureLevel, FyreNodeId, FyreNodeKind,
-    FyrePresentationHint, FyreReachabilityState, FyreRouteResponse, FyreSubtreeNode,
-    LocalVmlMockHost, RenderCommit, RenderOp, VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
+    FyreCapabilityProvider, FyreControlState, FyreCssEnv, FyreDialogKind,
+    FyreDialogResponse, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreInputEvent,
+    FyreInteractionStates, FyreMemoryPressureLevel, FyreNodeId, FyreNodeKind, FyrePresentationHint,
+    FyreReachabilityState, FyreRouteResponse, FyreSubtreeNode, JsonValue, LocalVmlMockHost,
+    RenderCommit, RenderOp, UrlContext, VSS_GENERIC_MEDIA_TYPE, diag_codes,
 };
 use fyre_gpui::{
-    ActiveModalPresentation, CAP_CLIPBOARD, CAP_FILE_PICKER, CAP_SHARE, FyreDeepLinkConfiguration,
+    ActiveModalPresentation, AriaChecked, AriaLive, AsyncImagePhase, CAP_CLIPBOARD,
+    CAP_FILE_PICKER, CAP_SHARE, FYRE_DIALECT, FyreCapabilityRegistry, FyreDeepLinkConfiguration,
     FyreDeepLinkRouter, FyreEngine, FyreFontRegistry, FyreImageLoader, FyreNodeStore,
-    FyreRestorableSessionState, FyreRootView, GpuiModifierParser, MAX_FROZEN_SNAPSHOTS,
-    MAX_HISTORY_DELTA, MAX_IMAGE_EDGE_PX, MAX_MODIFIERS_PER_NODE, MAX_STYLE_BYTES,
-    NavigationCoordinator, SafeAttributes, TagLookupResult, WaiAriaMetadata, clamp_dimensions,
-    supports_probe_statement,
+    FyreRestorableSessionState, FyreRootView, GPUI_BUILTIN_MODIFIERS, GpuiCapabilityAction,
+    GpuiModifierParser, GpuiShareCapability, MAX_FROZEN_SNAPSHOTS, MAX_HISTORY_DELTA,
+    MAX_IMAGE_EDGE_PX, MAX_MODIFIERS_PER_NODE, MAX_STYLE_BYTES, NavigationCoordinator,
+    RecordingShareBackend, SafeAttributes, TagLookupResult, VSS_MEDIA_TYPE, WaiAriaMetadata,
+    clamp_dimensions, gpui_macos_profile, supports_probe_statement,
 };
 use gpui::{IntoElement, ParentElement, div};
 
@@ -48,9 +55,48 @@ fn make_leaf(id: u64, tag: &str, text: &str) -> FyreSubtreeNode {
     }
 }
 
+fn make_text_leaf(id: u64, text: &str) -> FyreSubtreeNode {
+    FyreSubtreeNode {
+        id: FyreNodeId(id),
+        kind: FyreNodeKind::Text,
+        tag: String::new(),
+        text: text.to_owned(),
+        attributes: BTreeMap::new(),
+        resolved_styles: Vec::new(),
+        inline_style: None,
+        control_state: None,
+        interaction_states: FyreInteractionStates::NONE,
+        children: Vec::new(),
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[test]
 fn boot_time_manifest_extensibility_capabilities_and_native_functions() {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_static_route(
         "/ext",
         r#"<!doctype gpui+vml><html><body><CustomBadge label="hello" /></body></html>"#,
@@ -99,14 +145,14 @@ fn boot_time_manifest_extensibility_capabilities_and_native_functions() {
     assert!(manifest.capability_ids.iter().any(|c| c == CAP_FILE_PICKER));
     assert!(manifest.capability_ids.iter().any(|c| c == CAP_SHARE));
 
-    // Verify Layer-2 clipboard capability via C ABI hook!
+    // Verify canonical Layer-2 clipboard capability via C ABI hook!
     let write_res = engine
-        .invoke_capability(CAP_CLIPBOARD, "writeText", r#"{"text":"Fyre GPUI!"}"#)
-        .expect("clipboard writeText must succeed");
-    assert!(write_res.contains("true"));
+        .invoke_capability(CAP_CLIPBOARD, "write", r#"{"text":"Fyre GPUI!"}"#)
+        .expect("clipboard write must succeed");
+    assert!(write_res.contains("\"ok\":true"));
     let read_res = engine
-        .invoke_capability(CAP_CLIPBOARD, "readText", "{}")
-        .expect("clipboard readText must succeed");
+        .invoke_capability(CAP_CLIPBOARD, "read", "{}")
+        .expect("clipboard read must succeed");
     assert!(read_res.contains("Fyre GPUI!"));
 
     // Verify native function RPC via C ABI hook!
@@ -119,8 +165,53 @@ fn boot_time_manifest_extensibility_capabilities_and_native_functions() {
 }
 
 #[test]
+fn runtime_capabilities_remain_dynamically_observable_after_start() {
+    struct DynamicHaptics;
+    impl FyreCapabilityProvider for DynamicHaptics {
+        fn capability_id(&self) -> &str {
+            "fyre.haptics"
+        }
+        fn supported_methods(&self) -> &[&str] {
+            &["trigger"]
+        }
+        fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
+            if method != "trigger" {
+                return Err(format!("unsupported {method}"));
+            }
+            let parsed = JsonValue::parse(payload_json).unwrap_or(JsonValue::Null);
+            let style = parsed.get("style").and_then(JsonValue::as_str).unwrap_or("light");
+            Ok(format!("{{\"ok\":true,\"style\":\"{style}\"}}"))
+        }
+    }
+
+    let host = LocalVmlMockHost::new(gpui_macos_profile());
+    let mut engine = FyreEngine::new(host);
+    let _ = engine.start().expect("start");
+
+    // Boot-frozen dialect items MUST reject post-start registration:
+    assert!(
+        engine
+            .register_view("LateView", None, Arc::new(|_, _, _| div().into_any_element()))
+            .is_err()
+    );
+    assert!(engine.register_modifier("lateMod", None, Arc::new(|_, _| Ok(()))).is_err());
+    assert!(engine.register_function("lateFn", Arc::new(|_, _, _| Ok("{}".to_owned()))).is_err());
+
+    // Runtime capabilities MUST stay dynamically registerable & observable after start() (SPEC §3.5):
+    assert!(engine.invoke_capability("fyre.haptics", "trigger", r#"{"style":"light"}"#).is_err());
+    engine.register_capability(Arc::new(DynamicHaptics));
+    let out = engine
+        .invoke_capability("fyre.haptics", "trigger", r#"{"style":"success"}"#)
+        .expect("dynamically registered capability must be immediately invocable");
+    assert!(out.contains("\"ok\":true"));
+
+    engine.unregister_capability("fyre.haptics");
+    assert!(engine.invoke_capability("fyre.haptics", "trigger", r#"{"style":"light"}"#).is_err());
+}
+
+#[test]
 fn lifo_custom_modifier_override_and_generation_cache_invalidation() {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_static_route("/m", r#"<!doctype gpui+vml><html><body><Div /></body></html>"#);
     let mut engine = FyreEngine::new(host);
 
@@ -178,11 +269,11 @@ fn lifo_custom_modifier_override_and_generation_cache_invalidation() {
 }
 
 #[test]
-fn tag_lookup_typo_hint_binding_and_custom_event_json_validation() {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+fn tag_lookup_unidirectional_edits_attr_and_custom_event_json_validation() {
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_static_route(
         "/t",
-        r#"<!doctype gpui+vml><html><body><TextField id="f" value="init" /></body></html>"#,
+        r##"<!doctype gpui+vml><html><body><TextField id="f" value="init" data-col="#10b981" /></body></html>"##,
     );
     let mut engine = FyreEngine::new(host);
     let _ = engine.start();
@@ -200,7 +291,7 @@ fn tag_lookup_typo_hint_binding_and_custom_event_json_validation() {
         assert_eq!(guard.lookup("TotallyUnknownElement"), TagLookupResult::Unknown);
     }
 
-    // `$binding` optimistic attribute mutation + `<attr>Changed` event.
+    // Strict unidirectional EditControl: MUST NOT mutate DOM `node.attributes` locally!
     let tf_id = engine
         .session(tab)
         .unwrap()
@@ -210,10 +301,37 @@ fn tag_lookup_typo_hint_binding_and_custom_event_json_validation() {
         .find(|n| n.tag == "TextField")
         .unwrap()
         .id;
-    assert!(engine.mutate_bound_attribute(tab, tf_id, "value", Some("updated".to_owned())));
+    assert!(engine.dispatch_input(
+        tab,
+        FyreInputEvent::EditControl {
+            node_id: tf_id,
+            state: FyreControlState::text_with_selection("updated", Some(7), Some(7)),
+            edit_revision: 0,
+        },
+    ));
     assert_eq!(
         engine.session(tab).unwrap().store.get(tf_id).and_then(|n| n.attr("value")),
-        Some("updated")
+        Some("init"),
+        "local EditControl MUST NOT mutate DOM node.attributes"
+    );
+
+    // One-way typed `attr(data-col type(<color>), #000000)` works cleanly without writeback!
+    let tf_attrs = engine.session(tab).unwrap().store.get(tf_id).unwrap().attributes.clone();
+    let resolved = engine.resolve_node_style(
+        tf_id,
+        "TextField",
+        &[".bg(attr(data-col type(<color>), #000000))".to_owned()],
+        None,
+        &tf_attrs,
+    );
+    assert!(resolved.bg.is_some());
+
+    // Legacy `$` binding syntax MUST be rejected cleanly with `FYRE-MOD-004`!
+    let parser = GpuiModifierParser::new();
+    let parsed_legacy = parser.parse_cached(".sheet($open, :modal)", 1);
+    assert!(
+        parsed_legacy.diagnostics.iter().any(|d| d.code == diag_codes::MOD_LIMIT_EXCEEDED),
+        "legacy $-prefixed binding token must be rejected with FYRE-MOD-004"
     );
 
     // Malformed CustomEvent JSON MUST be rejected with `FYRE-EVT-001`!
@@ -245,7 +363,7 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
     let mut store = FyreNodeStore::new();
     let c1 = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 1,
+        sequence: 1,
         timestamp_ns: 0,
         ops: vec![RenderOp::ReplaceRoot { root: deep }],
         style_table: Vec::new(),
@@ -267,7 +385,7 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
     let r_dag = store_dag.apply_commit(
         &RenderCommit {
             tab_id: fyre_bridge::FyreTabId(1),
-            revision: 1,
+            sequence: 1,
             timestamp_ns: 0,
             ops: vec![RenderOp::ReplaceRoot { root: dag_root }],
             style_table: Vec::new(),
@@ -282,7 +400,7 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
     let mut seq_store = FyreNodeStore::new();
     let seq0 = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 0,
+        sequence: 0,
         timestamp_ns: 0,
         ops: vec![RenderOp::ReplaceRoot { root: make_leaf(1, "Text", "x") }],
         style_table: Vec::new(),
@@ -292,7 +410,7 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
 
     let seq_max = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: u64::MAX,
+        sequence: u64::MAX,
         timestamp_ns: 0,
         ops: vec![RenderOp::ReplaceRoot { root: make_leaf(1, "Text", "max") }],
         style_table: Vec::new(),
@@ -302,7 +420,7 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
 
     let seq_wrap = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 1,
+        sequence: 1,
         timestamp_ns: 0,
         ops: vec![RenderOp::SetText { node_id: FyreNodeId(1), text: "wrapped".to_owned() }],
         style_table: Vec::new(),
@@ -313,7 +431,7 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
     // Sequence gap (1 -> 5) triggers FYRE-BRIDGE-001 + needs_resync!
     let seq_gap = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 5,
+        sequence: 5,
         timestamp_ns: 0,
         ops: vec![RenderOp::SetText { node_id: FyreNodeId(1), text: "gap".to_owned() }],
         style_table: Vec::new(),
@@ -326,10 +444,19 @@ fn store_2000_depth_dag_rejection_and_sequence_validation_wraparound_resync() {
 }
 
 #[test]
-fn adversarial_modifier_dos_budgets_vss11_and_safe_attributes_fuzz() {
+fn adversarial_modifier_dos_utf8_recursion_vss11_and_safe_attributes_fuzz() {
     let parser = GpuiModifierParser::new();
     let custom = HashMap::new();
     let attrs = BTreeMap::new();
+
+    // Multi-byte UTF-8 escapes in `lex_string` & invalid multi-byte tokens MUST NOT panic!
+    let utf8_escapes = parser.parse_cached(".p(\"\\é\") .bg(\"\\\\🚀\") .shadow_md()", 1);
+    assert!(!utf8_escapes.calls.is_empty());
+    let _ = parser.parse_cached(".p(12) é🚀✨ .bg(#10b981)", 1);
+
+    // Deeply nested `supports_probe_statement` prelude MUST cap recursion depth cleanly!
+    let deep_supports = format!("{}p(4){}", "(".repeat(128), ")".repeat(128));
+    assert!(!supports_probe_statement(&deep_supports, &[]));
 
     // > 32 KiB style DoS rejection (`FYRE-MOD-004`).
     let huge = ".p(4) ".repeat((MAX_STYLE_BYTES / 6) + 10);
@@ -404,27 +531,51 @@ fn adversarial_modifier_dos_budgets_vss11_and_safe_attributes_fuzz() {
     assert!(s_attr.bg.is_some());
     assert!(d_attr.is_empty());
 
-    // `SafeAttributes`: NaN, Inf, inverted ranges, `javascript:` URLs (`FYRE-ATTR-001`).
+    // `SafeAttributes`: NaN, Inf, inverted ranges, `:javascript:` / `javascript:` / `file://` URLs (`FYRE-ATTR-001`).
     let mut ad = Vec::new();
-    assert_eq!(SafeAttributes::non_negative_f64(FyreNodeId(1), "w", Some("NaN"), 10.0, &mut ad), 10.0);
-    assert_eq!(SafeAttributes::non_negative_f64(FyreNodeId(1), "w", Some("Infinity"), 10.0, &mut ad), 10.0);
+    assert_eq!(
+        SafeAttributes::non_negative_f64(FyreNodeId(1), "w", Some("NaN"), 10.0, &mut ad),
+        10.0
+    );
+    assert_eq!(
+        SafeAttributes::non_negative_f64(FyreNodeId(1), "w", Some("Infinity"), 10.0, &mut ad),
+        10.0
+    );
     let mut inv_range = BTreeMap::new();
     inv_range.insert("min".to_owned(), "100".to_owned());
     inv_range.insert("max".to_owned(), "10".to_owned());
     let (lo, hi) = SafeAttributes::closed_range(FyreNodeId(1), &inv_range, 0.0, 1.0, &mut ad);
     assert!(lo <= hi);
-    assert!(SafeAttributes::safe_url(FyreNodeId(1), "href", Some("javascript:alert(1)"), false, &mut ad).is_none());
-    assert!(SafeAttributes::safe_url(FyreNodeId(1), "href", Some("https://fyre.dev/docs"), false, &mut ad).is_some());
+    for evil in [
+        "javascript:alert(1)",
+        ":javascript:alert(1)",
+        "file:///etc/passwd",
+        "//evil.example/steal",
+        "data:image/svg+xml,<svg/>",
+        "https://fyre.dev/%0d%0aSet-Cookie:a=1",
+        "https://user:pass@fyre.dev/",
+    ] {
+        assert!(
+            SafeAttributes::safe_url(FyreNodeId(1), "href", Some(evil), false, &mut ad).is_none(),
+            "unsafe URL {evil:?} must be rejected"
+        );
+    }
+    assert!(
+        SafeAttributes::safe_url(FyreNodeId(1), "href", Some("https://fyre.dev/docs"), false, &mut ad)
+            .is_some()
+    );
     assert!(ad.iter().any(|d| d.code == diag_codes::ATTR_SANITIZED));
 
-    // All 13 WAI-ARIA attributes parsed cleanly.
+    // All 14 standard WAI-ARIA attributes parsed cleanly (`role` + 13 `aria-*`).
     let mut aria_attrs = BTreeMap::new();
     for (k, v) in [
         ("role", "slider"),
         ("aria-label", "Volume"),
+        ("aria-description", "Master output level"),
         ("aria-labelledby", "vol-lbl"),
         ("aria-describedby", "vol-desc"),
         ("aria-hidden", "false"),
+        ("aria-level", "3"),
         ("aria-disabled", "false"),
         ("aria-selected", "true"),
         ("aria-checked", "mixed"),
@@ -440,18 +591,170 @@ fn adversarial_modifier_dos_budgets_vss11_and_safe_attributes_fuzz() {
     let aria = WaiAriaMetadata::from_attributes(&aria_attrs, None);
     assert_eq!(aria.role.as_deref(), Some("slider"));
     assert_eq!(aria.label.as_deref(), Some("Volume"));
+    assert_eq!(aria.description.as_deref(), Some("Master output level"));
     assert_eq!(aria.labelled_by.as_deref(), Some("vol-lbl"));
     assert_eq!(aria.described_by.as_deref(), Some("vol-desc"));
+    assert!(!aria.hidden);
+    assert_eq!(aria.level, Some(3));
+    assert_eq!(aria.checked, Some(AriaChecked::Mixed));
+    assert_eq!(aria.selected, Some(true));
+    assert_eq!(aria.expanded, Some(true));
+    assert_eq!(aria.disabled, Some(false));
     assert_eq!(aria.value_now, Some(75.0));
+    assert_eq!(aria.value_min, Some(0.0));
+    assert_eq!(aria.value_max, Some(100.0));
     assert_eq!(aria.value_text.as_deref(), Some("75 percent"));
+    assert_eq!(aria.live, AriaLive::Assertive);
 
-    // Verify modifier lists between `fyre-bridge` and `fyre-gpui` are unified with 0 ghost modifiers.
+    // Verify modifier lists have 0 ghost modifiers.
     let gpui_mods = fyre_gpui::builtin_modifier_names();
     for ghost in ["active", "focus", "aspect_square"] {
         assert!(!gpui_mods.iter().any(|m| m == ghost), "ghost modifier '{ghost}' must not exist");
-        assert!(!fyre_bridge::GPUI_BUILTIN_MODIFIERS.contains(&ghost));
+        assert!(!GPUI_BUILTIN_MODIFIERS.contains(&ghost));
     }
-    assert_eq!(gpui_mods.len(), fyre_bridge::GPUI_BUILTIN_MODIFIERS.len());
+    assert_eq!(gpui_mods.len(), GPUI_BUILTIN_MODIFIERS.len());
+}
+
+#[test]
+fn file_picker_persists_selected_files_rejects_list_and_share_blocks_unsafe_urls() {
+    let reg = FyreCapabilityRegistry::with_gpui_builtins();
+
+    // 1. Forbidden arbitrary directory enumeration methods MUST be rejected!
+    for forbidden in ["list", "listDirectory", "readdir", "scan"] {
+        assert!(
+            reg.invoke(CAP_FILE_PICKER, forbidden, "{}").is_err(),
+            "filePicker.{forbidden} must be rejected"
+        );
+    }
+
+    // 2. Picking queues `PromptForPaths` sharing the REAL `Arc<Mutex<FilePickerState>>` (NOT a throwaway Arc!).
+    let initial = reg
+        .invoke(CAP_FILE_PICKER, "pick", r#"{"multiple":true,"accept":[".pdf",".png"]}"#)
+        .expect("initial pick");
+    let initial_json = JsonValue::parse(&initial).expect("valid json");
+    assert_eq!(initial_json.get("cancelled").and_then(JsonValue::as_bool), Some(true));
+
+    let actions = reg.take_pending_gpui_actions();
+    let prompt_state = actions
+        .into_iter()
+        .find_map(|a| match a {
+            GpuiCapabilityAction::PromptForPaths { target, .. } => Some(target),
+            _ => None,
+        })
+        .expect("PromptForPaths action must be queued");
+
+    // Simulate OS prompt returning 2 selected files directly into the shared state handle!
+    {
+        let mut st = prompt_state.lock().unwrap();
+        st.paths = vec![PathBuf::from("/tmp/report.pdf"), PathBuf::from("/tmp/photo.png")];
+        st.cancelled = false;
+    }
+
+    // Subsequent pick reads the persisted selected files in canonical `{files:[...],cancelled:false}` format!
+    let picked = reg
+        .invoke(CAP_FILE_PICKER, "pick", r#"{"multiple":true}"#)
+        .expect("picked files");
+    let picked_json = JsonValue::parse(&picked).expect("valid json");
+    assert_eq!(picked_json.get("cancelled").and_then(JsonValue::as_bool), Some(false));
+    let files = picked_json.get("files").and_then(JsonValue::as_array).expect("files array");
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].get("name").and_then(JsonValue::as_str), Some("report.pdf"));
+    assert_eq!(files[0].get("uri").and_then(JsonValue::as_str), Some("file:///tmp/report.pdf"));
+    assert_eq!(files[0].get("mimeType").and_then(JsonValue::as_str), Some("application/pdf"));
+    assert_eq!(files[1].get("name").and_then(JsonValue::as_str), Some("photo.png"));
+    assert_eq!(files[1].get("mimeType").and_then(JsonValue::as_str), Some("image/png"));
+
+    // 3. `fyre.share` MUST allow https/http and REJECT file://, javascript:, :javascript:, data:, intent:!
+    let share_backend = Arc::new(RecordingShareBackend::default());
+    let share_cap = GpuiShareCapability::new(share_backend);
+    assert!(
+        share_cap
+            .invoke("share", r#"{"title":"Docs","url":"https://fyre.dev/docs"}"#)
+            .is_ok()
+    );
+    for bad_url in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        ":javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "intent://scan/#Intent;end",
+        "//evil.example/share",
+    ] {
+        let payload = format!(r#"{{"url":"{bad_url}"}}"#);
+        assert!(
+            share_cap.invoke("share", &payload).is_err(),
+            "fyre.share must reject unsafe url {bad_url:?}"
+        );
+    }
+}
+
+#[test]
+fn font_registry_releases_raw_bytes_blocks_disallowed_ext_and_image_loader_blocks_bomb() {
+    // 1. Raw SFNT font bytes MUST be released immediately on `take_pending_gpui_fonts()` while metadata remains!
+    let mut fonts = FyreFontRegistry::new();
+    let sfnt_bytes = vec![
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x80, 0x00, 0x03, 0x00, 0x40, 0xde, 0xad, 0xbe,
+        0xef,
+    ];
+    let payload = FyreFontFacePayload {
+        node_id: FyreNodeId(77),
+        family: "FyreSans".to_owned(),
+        weight: 600,
+        style: FyreFontStyle::Normal,
+        display: FyreFontDisplay::Swap,
+        src_url: Some("https://cdn.fyre.dev/fonts/fyre-sans.ttf".to_owned()),
+        font_bytes: Some(sfnt_bytes.clone()),
+    };
+    assert!(matches!(
+        fonts.register_payload(None, &payload),
+        fyre_gpui::FontLoadOutcome::Loaded { .. }
+    ));
+    assert_eq!(fonts.retained_font_bytes(), sfnt_bytes.len());
+    let drained = fonts.take_pending_gpui_fonts();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].as_ref(), sfnt_bytes.as_slice());
+    assert_eq!(
+        fonts.retained_font_bytes(),
+        0,
+        "raw font bytes must be dropped immediately once handed to GPUI"
+    );
+    assert!(
+        fonts.match_face("fyresans", 700, FyreFontStyle::Normal).is_some(),
+        "lightweight CSS Fonts L4 face metadata must remain queryable after byte release"
+    );
+
+    // 2. Disallowed font extension (`.exe`) MUST be rejected!
+    let bad_ext = FyreFontFacePayload {
+        node_id: FyreNodeId(78),
+        family: "EvilFont".to_owned(),
+        weight: 400,
+        style: FyreFontStyle::Normal,
+        display: FyreFontDisplay::Swap,
+        src_url: Some("https://cdn.fyre.dev/fonts/malware.exe".to_owned()),
+        font_bytes: None,
+    };
+    match fonts.register_payload(None, &bad_ext) {
+        fyre_gpui::FontLoadOutcome::Failed(d) => assert_eq!(d.code, diag_codes::FONT_LOAD_ERROR),
+        other => panic!("expected FONT_LOAD_ERROR for .exe font URL, got {other:?}"),
+    }
+
+    // 3. Pre-decode image decompression-bomb rejection: 10,000x10,000 PNG header exceeds 4,096px!
+    let mut bomb_png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, // IHDR length = 13
+        b'I', b'H', b'D', b'R',
+    ];
+    bomb_png.extend_from_slice(&10_000u32.to_be_bytes()); // width = 10,000
+    bomb_png.extend_from_slice(&10_000u32.to_be_bytes()); // height = 10,000
+    bomb_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let data_uri = format!("data:image/png;base64,{}", encode_base64(&bomb_png));
+    let loader = FyreImageLoader::default();
+    let mut diags = Vec::new();
+    let phase = loader.resolve_phase(FyreNodeId(99), &data_uri, &mut diags);
+    assert!(
+        matches!(phase, AsyncImagePhase::Failure(_)),
+        "10,000x10,000 PNG decompression bomb must be rejected BEFORE decode, got {phase:?}"
+    );
 }
 
 #[test]
@@ -460,11 +763,15 @@ fn navigation_modals_frozen_snapshots_dialogs_deep_links_and_media_fonts() {
     assert_eq!(NavigationCoordinator::clamp_history_delta(9999), MAX_HISTORY_DELTA);
     assert_eq!(NavigationCoordinator::clamp_history_delta(-9999), -MAX_HISTORY_DELTA);
 
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_stylesheet("/styles/tokens.vss", VSS_GENERIC_MEDIA_TYPE, ":root { --x: #fff; }");
     host.register_stylesheet("/styles/app.vss", VSS_MEDIA_TYPE, ".a { .p(8); }");
-    host.register_route("/a", |_| FyreRouteResponse::vml(r#"<!doctype gpui+vml><html><body><Button id="b">A</Button></body></html>"#));
-    host.register_route("/b", |_| FyreRouteResponse::vml(r#"<!doctype gpui+vml><html><body><Text>B</Text></body></html>"#));
+    host.register_route("/a", |_, _| {
+        FyreRouteResponse::vml(r#"<!doctype gpui+vml><html><body><Button id="b">A</Button></body></html>"#)
+    });
+    host.register_route("/b", |_, _| {
+        FyreRouteResponse::vml(r#"<!doctype gpui+vml><html><body><Text>B</Text></body></html>"#)
+    });
 
     let mut engine = FyreEngine::new(host);
     let mut custom_schemes = BTreeMap::new();
@@ -523,7 +830,17 @@ fn navigation_modals_frozen_snapshots_dialogs_deep_links_and_media_fonts() {
     assert_eq!(decoded.url, "https://app.fyre.dev/a");
     assert_eq!(MAX_FROZEN_SNAPSHOTS, 16);
 
-    // Memory pressure & network reachability.
+    // Physical clockwise TRBL FyreCssEnv push + memory pressure & reachability.
+    engine.set_css_env(
+        tab,
+        FyreCssEnv {
+            safe_area_top: 28.0,
+            safe_area_right: 0.0,
+            safe_area_bottom: 16.0,
+            safe_area_left: 0.0,
+            keyboard_height: 0.0,
+        },
+    );
     engine.set_network_reachability(FyreReachabilityState {
         is_connected: false,
         is_expensive: false,
@@ -534,16 +851,16 @@ fn navigation_modals_frozen_snapshots_dialogs_deep_links_and_media_fonts() {
     engine.handle_memory_pressure(FyreMemoryPressureLevel::Warning);
     engine.flush_storage();
 
-    // 2. Font registry: valid SFNT, WOFF2 -> `FYRE-FONT-002`, > 16 MiB -> `FYRE-FONT-001`, CSS Fonts L4 match.
+    // 2. Font registry: valid SFNT, WOFF2 -> `FYRE-FONT-002`, CSS Fonts L4 match.
     let mut fonts = FyreFontRegistry::new();
     let valid_sfnt = FyreFontFacePayload {
+        node_id: FyreNodeId(10),
         family: "Inter".to_owned(),
-        source_url: None,
-        data: Some("data:font/ttf;base64,AAEAAAABAAAAAAAAAAAAAAAA".to_owned()),
+        src_url: Some("data:font/ttf;base64,AAEAAAABAAAAAAAAAAAAAAAA".to_owned()),
+        font_bytes: None,
         weight: 600,
         style: FyreFontStyle::Normal,
         display: FyreFontDisplay::Swap,
-        file_extension: Some("ttf".to_owned()),
     };
     assert!(matches!(
         fonts.register_payload(None, &valid_sfnt),
@@ -551,15 +868,15 @@ fn navigation_modals_frozen_snapshots_dialogs_deep_links_and_media_fonts() {
     ));
     assert!(fonts.match_face("inter", 700, FyreFontStyle::Normal).is_some());
 
-    // WOFF2 header (`wOF2` = `d09GMg==`) MUST emit `FYRE-FONT-002`!
+    // WOFF2 header (`wOF2`) MUST emit `FYRE-FONT-002`!
     let woff2 = FyreFontFacePayload {
+        node_id: FyreNodeId(11),
         family: "BadWoff2".to_owned(),
-        source_url: None,
-        data: Some("data:font/woff2;base64,d09GMgAAAAAAAAAAAAAAAA==".to_owned()),
+        src_url: None,
+        font_bytes: Some(b"wOF2\x00\x01\x00\x00\x00\x00\x00\x00".to_vec()),
         weight: 400,
         style: FyreFontStyle::Normal,
         display: FyreFontDisplay::Swap,
-        file_extension: Some("woff2".to_owned()),
     };
     match fonts.register_payload(None, &woff2) {
         fyre_gpui::FontLoadOutcome::Failed(d) => {
@@ -572,11 +889,52 @@ fn navigation_modals_frozen_snapshots_dialogs_deep_links_and_media_fonts() {
     assert_eq!(clamp_dimensions(8192, 4096, MAX_IMAGE_EDGE_PX), (MAX_IMAGE_EDGE_PX, 2048, true));
     let _loader = FyreImageLoader::default();
 
-    // 4. Debug-only DevTools MCP tools check!
+    // 4. Debug-only DevTools security guard + MCP tools check!
     #[cfg(debug_assertions)]
     {
+        use fyre_bridge::FyreDevToolsOptions;
         let mut devtools = fyre_gpui::DevToolsServer::new();
-        let _ = devtools.start(&mut engine, &FyreDevToolsOptions::default());
+        // Reject non-loopback `0.0.0.0` bind with `FYRE-DEVTOOLS-001`!
+        let bad_opts = FyreDevToolsOptions {
+            host: "0.0.0.0".to_owned(),
+            ..FyreDevToolsOptions::default()
+        };
+        let err_diag = devtools
+            .start(&mut engine, &bad_opts)
+            .expect_err("0.0.0.0 DevTools bind must be rejected");
+        assert_eq!(err_diag.code, diag_codes::DEVTOOLS_ERROR);
+
+        let info = devtools
+            .start(&mut engine, &FyreDevToolsOptions::default())
+            .expect("loopback DevTools start must succeed");
+        let token = devtools.bearer_token().expect("256-bit Bearer token").to_owned();
+        assert_eq!(token.len(), 64);
+        let auth = format!("Bearer {token}");
+        let host_hdr = format!("127.0.0.1:{}", info.port);
+        assert!(devtools.authorize_http_request(Some(&auth), None, Some(&host_hdr)).is_ok());
+        assert_eq!(
+            devtools.authorize_http_request(None, None, Some(&host_hdr)).unwrap_err().status_code(),
+            401
+        );
+        assert_eq!(
+            devtools
+                .authorize_http_request(
+                    Some(&auth),
+                    Some("https://evil.example"),
+                    Some(&host_hdr)
+                )
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+        assert_eq!(
+            devtools
+                .authorize_http_request(Some(&auth), None, Some("evil.example:9222"))
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+
         let tree_json = devtools
             .handle_mcp_tool(&engine, tab, "fyre.getTree", "{}")
             .expect("fyre.getTree must succeed in debug");
@@ -597,7 +955,7 @@ fn navigation_modals_frozen_snapshots_dialogs_deep_links_and_media_fonts() {
 fn headless_gpui_window_renders_tree_isolates_panics_and_populates_live_geometry(
     cx: &mut gpui::TestAppContext,
 ) {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_static_route(
         "/gpui-render",
         r##"<!doctype gpui+vml>
@@ -664,7 +1022,6 @@ fn headless_gpui_window_renders_tree_isolates_panics_and_populates_live_geometry
     let tracked = session.geometry.tracked_count();
     assert!(tracked > 0, "GPUI canvas prepaint must populate live GeometrySnapshot bounds");
 
-    // Verify at least one tracked node has positive pixel width & height!
     let has_positive_rect = session.store.nodes().keys().any(|&nid| {
         session
             .geometry
@@ -673,7 +1030,6 @@ fn headless_gpui_window_renders_tree_isolates_panics_and_populates_live_geometry
     });
     assert!(has_positive_rect, "expected real non-zero GPUI layout bounds in GeometrySnapshot");
 
-    // Verify interactive `<Button>` itself has real non-zero geometry bounds!
     let ok_btn_id = session.store.find_by_attr_id("ok-btn").expect("ok-btn exists");
     let ok_rect = session
         .geometry
@@ -684,8 +1040,255 @@ fn headless_gpui_window_renders_tree_isolates_panics_and_populates_live_geometry
         "interactive <Button> must have positive width & height, got {ok_rect:?}"
     );
 
-    // Verify FyreControlState usage compiles cleanly.
     let _ = FyreControlState::text("ok");
+}
+
+#[gpui::test]
+fn headless_gpui_renders_2000_deep_tree_without_stack_overflow(cx: &mut gpui::TestAppContext) {
+    let host = LocalVmlMockHost::new(gpui_macos_profile());
+    let mut engine = FyreEngine::new(host);
+    let _ = engine.start();
+    let tab = engine.open_tab(None);
+
+    // Build a 2,000-deep nested `<VStack>` chain terminating in `<Text>deep-leaf</Text>`.
+    let mut cur = make_leaf(2001, "Text", "");
+    cur.children.push(make_text_leaf(2002, "deep-leaf"));
+    for id in (1u64..=2000).rev() {
+        let mut parent = make_leaf(id, "VStack", "");
+        parent.children.push(cur);
+        cur = parent;
+    }
+
+    {
+        let session = engine.session_mut(tab).unwrap();
+        let res = session.store.apply_commit(
+            &RenderCommit {
+                tab_id: tab,
+                sequence: 1,
+                timestamp_ns: 1,
+                ops: vec![RenderOp::ReplaceRoot { root: cur }],
+                style_table: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            Some(&session.geometry),
+        );
+        assert!(res.applied);
+        assert_eq!(session.store.len(), 2002);
+    }
+
+    let engine_arc = Arc::new(Mutex::new(engine));
+    let eng_for_view = Arc::clone(&engine_arc);
+    let (_view, vcx) = cx.add_window_view(move |_window, _cx| FyreRootView::new(eng_for_view, tab));
+    vcx.run_until_parked();
+
+    let guard = engine_arc.lock().unwrap();
+    let session = guard.session(tab).unwrap();
+    assert_eq!(session.store.len(), 2002);
+    assert!(!session.accessibility.is_empty());
+}
+
+#[gpui::test]
+fn headless_gpui_uniform_list_10000_rich_rows_and_all_14_wai_aria_attributes(
+    cx: &mut gpui::TestAppContext,
+) {
+    let host = LocalVmlMockHost::new(gpui_macos_profile());
+    let mut engine = FyreEngine::new(host);
+    let _ = engine.start();
+    let tab = engine.open_tab(None);
+
+    // Build a root `<VStack>` containing:
+    //  - A 10,000-row `<UniformList id="big-list">` where every row is a rich `<HStack><Text> + <Badge>`!
+    //  - Elements covering ALL 14 standard WAI-ARIA attributes + IDREF resolution + `aria-hidden` + `aria-live`!
+    let mut next_id = 10u64;
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    let mut list_node = make_leaf(2, "UniformList", "");
+    list_node.attributes.insert("id".to_owned(), "big-list".to_owned());
+    list_node.inline_style = Some(".h(240) .w(480)".to_owned());
+    for i in 0..10_000usize {
+        let mut row = make_leaf(alloc(), "HStack", "");
+        row.inline_style = Some(".gap(8) .p(4) .items_center()".to_owned());
+
+        let mut lbl = make_leaf(alloc(), "Text", "");
+        lbl.children.push(make_text_leaf(alloc(), &format!("Row #{i}")));
+
+        let mut badge = make_leaf(alloc(), "Badge", "");
+        if i == 0 {
+            badge.attributes.insert("id".to_owned(), "row-badge-0".to_owned());
+        }
+        badge.children.push(make_text_leaf(alloc(), &format!("Tag {i}")));
+
+        row.children.push(lbl);
+        row.children.push(badge);
+        list_node.children.push(row);
+    }
+
+    // Label/description targets for IDREF resolution
+    let mut lbl_target = make_leaf(3, "Text", "");
+    lbl_target.attributes.insert("id".to_owned(), "vol-lbl".to_owned());
+    lbl_target.children.push(make_text_leaf(4, "Master Volume"));
+
+    let mut desc_target = make_leaf(5, "Text", "");
+    desc_target.attributes.insert("id".to_owned(), "vol-desc".to_owned());
+    desc_target.children.push(make_text_leaf(6, "Adjusts audio output"));
+
+    // Node carrying all range/state ARIA attributes + IDREFs + live region
+    let mut aria_full = make_leaf(7, "Slider", "");
+    for (k, v) in [
+        ("id", "aria-full"),
+        ("role", "slider"),
+        ("aria-labelledby", "vol-lbl"),
+        ("aria-describedby", "vol-desc"),
+        ("aria-level", "2"),
+        ("aria-checked", "mixed"),
+        ("aria-selected", "true"),
+        ("aria-expanded", "true"),
+        ("aria-disabled", "true"),
+        ("aria-valuenow", "75"),
+        ("aria-valuemin", "0"),
+        ("aria-valuemax", "100"),
+        ("aria-valuetext", "75 percent"),
+        ("aria-live", "assertive"),
+    ] {
+        aria_full.attributes.insert(k.to_owned(), v.to_owned());
+    }
+
+    // Node with `aria-hidden="true"` and child (BOTH must be excluded from accessibility tree!)
+    let mut hidden_parent = make_leaf(8, "VStack", "");
+    hidden_parent.attributes.insert("id".to_owned(), "aria-secret".to_owned());
+    hidden_parent.attributes.insert("aria-hidden".to_owned(), "true".to_owned());
+    let mut hidden_child = make_leaf(9, "Text", "");
+    hidden_child.attributes.insert("id".to_owned(), "aria-secret-child".to_owned());
+    hidden_child.children.push(make_text_leaf(alloc(), "Decorative"));
+    hidden_parent.children.push(hidden_child);
+
+    let mut root = make_leaf(1, "VStack", "");
+    root.inline_style = Some(".p(12) .gap(8) .w(640) .h(480)".to_owned());
+    root.children.push(list_node);
+    root.children.push(lbl_target);
+    root.children.push(desc_target);
+    root.children.push(aria_full);
+    root.children.push(hidden_parent);
+
+    {
+        let session = engine.session_mut(tab).unwrap();
+        let res = session.store.apply_commit(
+            &RenderCommit {
+                tab_id: tab,
+                sequence: 1,
+                timestamp_ns: 1,
+                ops: vec![RenderOp::ReplaceRoot { root }],
+                style_table: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            Some(&session.geometry),
+        );
+        assert!(res.applied);
+    }
+
+    let engine_arc = Arc::new(Mutex::new(engine));
+    let eng_for_view = Arc::clone(&engine_arc);
+    let (view, vcx) = cx.add_window_view(move |_window, _cx| FyreRootView::new(eng_for_view, tab));
+    vcx.run_until_parked();
+
+    // 1. Verify O(visible_rows) virtualization on 10,000 rich rows!
+    let (total_rows, last_rendered) = view.read_with(vcx, |v, _| {
+        let stats = v
+            .handles
+            .uniform_list_stats
+            .get(&FyreNodeId(2))
+            .expect("UniformList stats recorded");
+        (stats.total_rows(), stats.last_rendered_row_count())
+    });
+    assert_eq!(total_rows, 10_000, "UniformList must track all 10,000 rows");
+    assert!(
+        last_rendered > 0 && last_rendered < 100,
+        "10,000-row UniformList must only render visible window rows (O(visible)), rendered {last_rendered}"
+    );
+
+    // 2. Verify rich child element rendering inside visible `<UniformList>` row (NOT flattened text!).
+    let guard = engine_arc.lock().unwrap();
+    let session = guard.session(tab).unwrap();
+    let badge0_id = session.store.find_by_attr_id("row-badge-0").expect("row-badge-0 exists");
+    let badge0_rect = session
+        .geometry
+        .layout_box(badge0_id)
+        .expect("visible rich <Badge> child inside <UniformList> row must have live geometry");
+    assert!(
+        badge0_rect.width > 0.0 && badge0_rect.height > 0.0,
+        "rich row child <Badge> must render with positive pixel bounds, got {badge0_rect:?}"
+    );
+
+    // 3. Verify ALL 14 standard WAI-ARIA attributes + IDREF resolution + live region + `aria-hidden` exclusion!
+    let a11y = &session.accessibility;
+    let slider_a11y = a11y.get(FyreNodeId(7)).expect("aria-full must exist in accessibility tree");
+    assert_eq!(slider_a11y.role, "slider");
+    assert_eq!(slider_a11y.label.as_deref(), Some("Master Volume"));
+    assert_eq!(slider_a11y.description.as_deref(), Some("Adjusts audio output"));
+    assert_eq!(slider_a11y.level, Some(2));
+    assert_eq!(slider_a11y.checked, Some(AriaChecked::Mixed));
+    assert_eq!(slider_a11y.selected, Some(true));
+    assert_eq!(slider_a11y.expanded, Some(true));
+    assert!(slider_a11y.disabled);
+    assert_eq!(slider_a11y.value_now, Some(75.0));
+    assert_eq!(slider_a11y.value_min, Some(0.0));
+    assert_eq!(slider_a11y.value_max, Some(100.0));
+    assert_eq!(slider_a11y.value_text.as_deref(), Some("75 percent"));
+    assert_eq!(slider_a11y.live, AriaLive::Assertive);
+
+    assert!(
+        a11y.live_announcements()
+            .iter()
+            .any(|a| a.node_id == FyreNodeId(7) && a.politeness == AriaLive::Assertive),
+        "aria-live='assertive' must queue a live announcement"
+    );
+    assert!(a11y.get(FyreNodeId(8)).is_none(), "aria-hidden='true' parent must be excluded");
+    assert!(a11y.get(FyreNodeId(9)).is_none(), "aria-hidden='true' descendant must be excluded");
+}
+
+#[gpui::test]
+fn side_effect_flush_releases_engine_lock_before_invoking_gpui(cx: &mut gpui::TestAppContext) {
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
+    host.register_static_route(
+        "/fx",
+        r#"<!doctype gpui+vml><html><body><Text>Side-effect test</Text></body></html>"#,
+    );
+    let mut engine = FyreEngine::new(host);
+    let _ = engine.start();
+    let tab = engine.open_tab(Some("/fx"));
+
+    // Queue BOTH a clipboard side effect AND a pending SFNT font face upload.
+    engine
+        .invoke_capability(CAP_CLIPBOARD, "write", r#"{"text":"lock-free-flush"}"#)
+        .expect("clipboard write");
+    {
+        let reg = engine.font_registry();
+        let mut guard = reg.lock().unwrap();
+        let _ = guard.register_raw_bytes(
+            Some(FyreNodeId(1)),
+            "FlushSans",
+            400,
+            FyreFontStyle::Normal,
+            FyreFontDisplay::Swap,
+            vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x80, 0x00, 0x03, 0x00, 0x40],
+        );
+        assert!(guard.retained_font_bytes() > 0);
+    }
+
+    let engine_arc = Arc::new(Mutex::new(engine));
+    let eng_for_view = Arc::clone(&engine_arc);
+    let (_view, vcx) = cx.add_window_view(move |_window, _cx| FyreRootView::new(eng_for_view, tab));
+    vcx.run_until_parked();
+
+    // After render, side effects were flushed AFTER dropping `engine.lock()`:
+    // font bytes released to 0 and capability actions drained cleanly!
+    let guard = engine_arc.lock().unwrap();
+    assert_eq!(guard.font_registry().lock().unwrap().retained_font_bytes(), 0);
+    assert!(guard.take_pending_gpui_side_effects().is_empty());
 }
 
 #[test]
@@ -701,7 +1304,7 @@ fn set_text_on_element_updates_text_child_and_store_text_content() {
             .apply_commit(
                 &RenderCommit {
                     tab_id: fyre_bridge::FyreTabId(1),
-                    revision: 1,
+                    sequence: 1,
                     timestamp_ns: 0,
                     ops: vec![RenderOp::ReplaceRoot { root: el }],
                     style_table: Vec::new(),
@@ -719,7 +1322,7 @@ fn set_text_on_element_updates_text_child_and_store_text_content() {
             .apply_commit(
                 &RenderCommit {
                     tab_id: fyre_bridge::FyreTabId(1),
-                    revision: 2,
+                    sequence: 2,
                     timestamp_ns: 0,
                     ops: vec![RenderOp::SetText { node_id: FyreNodeId(1), text: "42".to_owned() }],
                     style_table: Vec::new(),
@@ -735,7 +1338,7 @@ fn set_text_on_element_updates_text_child_and_store_text_content() {
 
 #[gpui::test]
 fn interactive_controls_geometry_and_wired_modifiers(cx: &mut gpui::TestAppContext) {
-    let mut host = LocalVmlMockHost::new(FyreClientProfile::gpui_macos_default());
+    let mut host = LocalVmlMockHost::new(gpui_macos_profile());
     host.register_static_route(
         "/controls-geo",
         r##"<!doctype gpui+vml>
@@ -795,4 +1398,6 @@ fn interactive_controls_geometry_and_wired_modifiers(cx: &mut gpui::TestAppConte
             && (child_rect.y - (box_rect.y + 12.0)).abs() < 2.0,
         "expected #abs-child at (+24, +12) from #abs-box, got box={box_rect:?}, child={child_rect:?}"
     );
+
+    let _ = UrlContext::Link;
 }

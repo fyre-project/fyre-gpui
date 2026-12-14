@@ -1,6 +1,6 @@
 [package]
 name = "fyre-showcase-kit"
-description = "16-route interactive VML 2.0 + VSS 1.0 showcase kit, 3-tab syntax-highlighted Source Inspector, and GPUI ShowcaseView"
+description = "16-route interactive VML 2.1.0 + VSS 1.1.0 showcase kit, 3-tab syntax-highlighted Source Inspector, and GPUI ShowcaseView"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

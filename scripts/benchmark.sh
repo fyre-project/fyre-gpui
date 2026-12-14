@@ -56,7 +56,7 @@ echo "==> 5. Release DEBUG / DevTools Symbol Strip Audit (nm)..."
 if command -v nm >/dev/null 2>&1; then
   for bin in "$SHOWCASE_BIN" "$STARTER_BIN"; do
     SYMS="$(nm -gU "$bin" 2>/dev/null || nm "$bin" 2>/dev/null || true)"
-    for dbg_sym in FyreDiagnosticsOverlay FyreNodeHighlightOverlay DevToolsServer; do
+    for dbg_sym in FyreDiagnosticsOverlay FyreNodeHighlightOverlay DevToolsServer devtools_guard; do
       if grep -q "$dbg_sym" <<< "$SYMS"; then
         echo "ERROR: Debug-only symbol '$dbg_sym' leaked into Release binary $bin!" >&2
         exit 1

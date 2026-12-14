@@ -8,18 +8,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreControlStateSchema, FyreDiagnostic, FyreDialectManifest,
-    FyreElementDefinitionSpec, FyreNodeId, FyreTabId, VML_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
+    FyreControlStateSchema, FyreDiagnostic, FyreDialectManifest, FyreElementDefinitionSpec,
+    FyreNodeId, FyreTabId, diag_codes, validate_dialect_tag_name,
 };
 use gpui::{AnyElement, App, Window};
 
-use crate::modifiers::{CustomModifierEntry, CustomModifierHandler, GpuiResolvedStyle, builtin_modifier_names};
+use crate::modifiers::{
+    CustomModifierEntry, CustomModifierHandler, GpuiResolvedStyle, builtin_modifier_names,
+};
 use crate::store::{FyreNode, FyreNodeStore};
+use crate::{FYRE_DIALECT, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
 
-/// Exact 8 lowercase VML Core reserved envelope tags (`SPEC.md` §3.2).
-/// PascalCase `<Link>` and `<Title>` are NOT in this set and MUST be accepted!
-pub const RESERVED_ENVELOPE_TAGS: [&str; 8] =
-    ["vml", "head", "body", "script", "style", "link", "title", "meta"];
+/// Exact 9 lowercase VML Core reserved envelope tags (`SPEC.md` §3.2):
+/// `vml`, `head`, `body`, `title`, `meta`, `link`, `script`, `style`, `template`.
+/// PascalCase `<Link>`, `<Title>`, `<Template>` are NOT in this set and MUST be accepted!
+pub use fyre_bridge::RESERVED_ENVELOPE_TAGS;
 
 /// Render context passed to custom GPUI view builders (`SPEC.md` §7.1).
 pub struct CustomViewContext<'a> {
@@ -109,24 +112,10 @@ impl FyreElementRegistry {
     }
 
     /// Validates a dialect element tag name against `SPEC.md` §3.2–§3.4 rules.
-    /// Rejects ONLY the 8 exact lowercase reserved envelope tags; accepts PascalCase `<Link>` & `<Title>`.
+    /// Rejects ONLY the 9 exact lowercase reserved envelope tags (`FYRE-TAG-004`);
+    /// accepts PascalCase `<Link>`, `<Title>`, `<Template>`.
     pub fn validate_tag_name(tag_name: &str) -> Result<(), FyreDiagnostic> {
-        if tag_name.is_empty()
-            || tag_name.as_bytes()[0].is_ascii_digit()
-            || tag_name.bytes().any(|b| b <= 0x20 || b == 0x7F)
-        {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::TAG_CONTEXT,
-                format!("Invalid dialect element tag name '{tag_name}'."),
-            ));
-        }
-        if RESERVED_ENVELOPE_TAGS.contains(&tag_name) {
-            return Err(FyreDiagnostic::warning(
-                diag_codes::TAG_CONTEXT,
-                format!("Cannot register reserved lowercase VML envelope tag '<{tag_name}>'."),
-            ));
-        }
-        Ok(())
+        validate_dialect_tag_name(tag_name)
     }
 
     /// Registers a non-throwing custom GPUI view (`SPEC.md` §7.1). Must be called before `start()`.

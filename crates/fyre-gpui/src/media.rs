@@ -1,7 +1,7 @@
 //! Remote web fonts (`FyreFontRegistry` -> `cx.text_system().add_fonts`, 16 MiB cap,
-//! `FYRE-FONT-001` / `FYRE-FONT-002`, CSS Fonts L4 matching) and asynchronous media
-//! (`FyreImageLoader` -> bounded LRU, 4,096px downsampling cap, `phase.empty`/`success`/`failure`)
-//! (`SPEC.md` §8.2 & §10.1–§10.2).
+//! `FYRE-FONT-001` / `FYRE-FONT-002`, CSS Fonts L4 matching, immediate raw byte release after
+//! GPUI registration) and asynchronous media (`FyreImageLoader` -> bounded LRU, pre-decode
+//! 4,096px decompression-bomb cap, `phase.empty`/`success`/`failure`) (`SPEC.md` §8.2 & §10.1–§10.2).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fyre_bridge::{
-    FyreDiagnostic, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreNodeId, diag_codes,
-    sha256_hex,
+    FontContainerKind, FyreDiagnostic, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle,
+    FyreNodeId, UrlContext, detect_font_container, diag_codes, is_allowed_font_extension,
+    sanitize_font_extension, sanitize_url, sha256_hex,
 };
 use gpui::{App, Image as GpuiImage, ImageFormat as GpuiImageFormat};
 
@@ -54,6 +55,10 @@ pub trait FyreImageResourceFetcher: Send + Sync {
 }
 
 /// Registered SFNT font face held in [`FyreFontRegistry`].
+///
+/// Once registered with GPUI via [`FyreFontRegistry::take_pending_gpui_fonts`] or
+/// [`FyreFontRegistry::flush_to_gpui`], `bytes` is drained and shrunk to 0 bytes so up to
+/// 16 MiB per font face is never retained indefinitely in RAM!
 #[derive(Debug, Clone)]
 pub struct RegisteredFontFace {
     pub family: String,
@@ -62,6 +67,7 @@ pub struct RegisteredFontFace {
     pub style: FyreFontStyle,
     pub display: FyreFontDisplay,
     pub bytes: Vec<u8>,
+    pub byte_len: usize,
     pub registered_with_gpui: bool,
 }
 
@@ -73,8 +79,9 @@ pub enum FontLoadOutcome {
 }
 
 /// Remote font registry with CSS Fonts Level 4 matching, SFNT validation, WOFF/WOFF2
-/// rejection (`FYRE-FONT-002`), 16 MiB cap (`FYRE-FONT-001`), optional disk cache, and
-/// live `cx.text_system().add_fonts(...)` registration (`SPEC.md` §10.1).
+/// rejection (`FYRE-FONT-002`), 16 MiB cap (`FYRE-FONT-001`), strict extension allowlisting
+/// (`ttf`/`otf`/`woff2`/`ttc`), optional disk cache, immediate raw byte release after GPUI upload,
+/// and live `cx.text_system().add_fonts(...)` registration (`SPEC.md` §10.1).
 pub struct FyreFontRegistry {
     faces: Vec<RegisteredFontFace>,
     fetcher: Option<Arc<dyn FyreFontResourceFetcher>>,
@@ -101,96 +108,149 @@ impl FyreFontRegistry {
         self.disk_cache_dir = dir;
     }
 
+    /// Snapshots fetch configuration so callers can perform network/disk I/O without holding locks.
+    #[must_use]
+    pub fn snapshot_fetch_config(
+        &self,
+    ) -> (Option<Arc<dyn FyreFontResourceFetcher>>, Option<PathBuf>) {
+        (self.fetcher.clone(), self.disk_cache_dir.clone())
+    }
+
     #[must_use]
     pub fn face_count(&self) -> usize {
         self.faces.len()
     }
 
-    /// Registers a [`FyreFontFacePayload`] (from `CRANE_EVENT_FONT_FACE` or `<FontFace>`),
-    /// validating URL, size (`<= 16 MiB`), and SFNT container headers.
-    pub fn register_payload(
-        &mut self,
+    /// Total raw font payload bytes currently retained in memory awaiting GPUI upload.
+    /// Drops to `0` immediately after [`Self::take_pending_gpui_fonts`] / [`Self::flush_to_gpui`].
+    #[must_use]
+    pub fn retained_font_bytes(&self) -> usize {
+        self.faces.iter().map(|f| f.bytes.len()).sum()
+    }
+
+    /// Resolves raw font bytes for a [`FyreFontFacePayload`] without requiring mutable registry access
+    /// (allowing callers to perform disk/network fetches outside mutex locks).
+    pub fn resolve_payload_bytes(
         node_id: Option<FyreNodeId>,
         payload: &FyreFontFacePayload,
-    ) -> FontLoadOutcome {
-        let with_node = |d: FyreDiagnostic| match node_id {
+        fetcher: Option<&Arc<dyn FyreFontResourceFetcher>>,
+        disk_cache_dir: Option<&Path>,
+    ) -> Result<Vec<u8>, FyreDiagnostic> {
+        let eff_node = node_id.or_else(|| (payload.node_id.0 != 0).then_some(payload.node_id));
+        let with_node = |d: FyreDiagnostic| match eff_node {
             Some(id) => d.with_node(id),
             None => d,
         };
         if payload.family.trim().is_empty() {
-            return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
+            return Err(with_node(FyreDiagnostic::warning(
                 diag_codes::FONT_LOAD_ERROR,
                 "FontFace missing required 'family' name.",
             )));
         }
 
-        let raw_bytes: Vec<u8> = if let Some(ref inline_data) = payload.data {
-            if let Some(decoded) = decode_base64_or_raw(inline_data) {
-                decoded
-            } else {
-                return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
-                    diag_codes::FONT_LOAD_ERROR,
-                    format!("Corrupt inline font data for '{}'.", payload.family),
-                )));
-            }
-        } else if let Some(ref url) = payload.source_url {
-            let mut attr_diags = Vec::new();
-            let Some(safe_url) = SafeAttributes::safe_url(
-                node_id.unwrap_or(FyreNodeId(0)),
-                "src",
-                Some(url),
-                true,
-                &mut attr_diags,
-            ) else {
-                return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
-                    diag_codes::FONT_LOAD_ERROR,
-                    format!("Invalid or unsafe font URL '{url}' for '{}'.", payload.family),
-                )));
-            };
+        if let Some(ref inline_bytes) = payload.font_bytes {
+            return Ok(inline_bytes.clone());
+        }
 
-            if let Some(cached) = self.read_disk_cache(&safe_url) {
-                cached
-            } else if let Some(ref fetcher) = self.fetcher {
-                match fetcher.fetch_font_data(&safe_url, MAX_FONT_BYTES) {
-                    Ok(res) => {
-                        if res.data.len() > MAX_FONT_BYTES {
-                            return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
-                                diag_codes::FONT_LOAD_ERROR,
-                                format!(
-                                    "Font '{}' exceeded 16 MiB size cap ({} bytes).",
-                                    payload.family,
-                                    res.data.len()
-                                ),
-                            )));
-                        }
-                        self.write_disk_cache(&safe_url, &res.data);
-                        res.data
-                    }
-                    Err(err) => {
-                        return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
-                            diag_codes::FONT_LOAD_ERROR,
-                            format!("Failed to download font '{}' from '{safe_url}': {err}", payload.family),
-                        )));
-                    }
-                }
-            } else {
-                return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
-                    diag_codes::FONT_LOAD_ERROR,
-                    format!(
-                        "No FyreFontResourceFetcher configured to fetch '{}' from '{safe_url}'.",
-                        payload.family
-                    ),
-                )));
-            }
-        } else {
-            return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
+        let Some(ref url) = payload.src_url else {
+            return Err(with_node(FyreDiagnostic::warning(
                 diag_codes::FONT_LOAD_ERROR,
-                format!("FontFace '{}' provided neither 'src' URL nor inline 'data'.", payload.family),
+                format!(
+                    "FontFace '{}' provided neither 'src_url' nor binary 'font_bytes'.",
+                    payload.family
+                ),
             )));
         };
 
+        let safe_url = sanitize_url(url, UrlContext::Font).map_err(|err| {
+            with_node(FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD_ERROR,
+                format!("Invalid or unsafe font URL '{url}' for '{}': {err}", payload.family),
+            ))
+        })?;
+
+        if safe_url.to_ascii_lowercase().starts_with("data:") {
+            return decode_data_font_uri(&safe_url).ok_or_else(|| {
+                with_node(FyreDiagnostic::warning(
+                    diag_codes::FONT_LOAD_ERROR,
+                    format!("Corrupt inline data:font payload for '{}'.", payload.family),
+                ))
+            });
+        }
+
+        // Enforce strict font extension allowlist when URL path carries a file extension.
+        if let Some(ext) = extract_url_path_extension(&safe_url)
+            && !is_allowed_font_extension(&ext)
+        {
+            return Err(with_node(FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD_ERROR,
+                format!(
+                    "Rejected disallowed font file extension '.{ext}' in URL '{safe_url}' for '{}'.",
+                    payload.family
+                ),
+            )));
+        }
+
+        if let Some(dir) = disk_cache_dir
+            && let Some(cached) = read_disk_cache_from(dir, &safe_url)
+        {
+            return Ok(cached);
+        }
+
+        let Some(fetcher) = fetcher else {
+            return Err(with_node(FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD_ERROR,
+                format!(
+                    "No FyreFontResourceFetcher configured to fetch '{}' from '{safe_url}'.",
+                    payload.family
+                ),
+            )));
+        };
+
+        let res = fetcher.fetch_font_data(&safe_url, MAX_FONT_BYTES).map_err(|err| {
+            with_node(FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD_ERROR,
+                format!("Failed to download font '{}' from '{safe_url}': {err}", payload.family),
+            ))
+        })?;
+        if res.data.len() > MAX_FONT_BYTES {
+            return Err(with_node(FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD_ERROR,
+                format!(
+                    "Font '{}' exceeded 16 MiB size cap ({} bytes).",
+                    payload.family,
+                    res.data.len()
+                ),
+            )));
+        }
+        if let Some(dir) = disk_cache_dir
+            && let Some(container) = detect_font_container(&res.data)
+            && container.is_raw_sfnt()
+        {
+            write_disk_cache_to(dir, &safe_url, container.extension(), &res.data);
+        }
+        Ok(res.data)
+    }
+
+    /// Registers a [`FyreFontFacePayload`] (from `CRANE_EVENT_FONT_FACE` or `<FontFace>`),
+    /// validating URL, extension allowlist, size (`<= 16 MiB`), and SFNT container headers.
+    pub fn register_payload(
+        &mut self,
+        node_id: Option<FyreNodeId>,
+        payload: &FyreFontFacePayload,
+    ) -> FontLoadOutcome {
+        let eff_node = node_id.or_else(|| (payload.node_id.0 != 0).then_some(payload.node_id));
+        let raw_bytes = match Self::resolve_payload_bytes(
+            eff_node,
+            payload,
+            self.fetcher.as_ref(),
+            self.disk_cache_dir.as_deref(),
+        ) {
+            Ok(bytes) => bytes,
+            Err(diag) => return FontLoadOutcome::Failed(diag),
+        };
         self.register_raw_bytes(
-            node_id,
+            eff_node,
             &payload.family,
             payload.weight,
             payload.style,
@@ -214,6 +274,12 @@ impl FyreFontRegistry {
             Some(id) => d.with_node(id),
             None => d,
         };
+        if family.trim().is_empty() {
+            return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
+                diag_codes::FONT_LOAD_ERROR,
+                "FontFace missing required 'family' name.",
+            )));
+        }
         if bytes.len() > MAX_FONT_BYTES {
             return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
                 diag_codes::FONT_LOAD_ERROR,
@@ -227,31 +293,31 @@ impl FyreFontRegistry {
             )));
         }
 
-        let tag = &bytes[0..4];
-        if tag == b"wOFF" || tag == b"wOF2" {
-            return FontLoadOutcome::Failed(with_node(
-                FyreDiagnostic::warning(
-                    diag_codes::FONT_UNSUPPORTED_CONTAINER,
-                    format!(
-                        "Font '{family}' uses un-decoded WOFF/WOFF2 container; GPUI requires raw SFNT (.ttf/.otf/.ttc)."
+        match detect_font_container(&bytes) {
+            Some(FontContainerKind::Woff | FontContainerKind::Woff2) => {
+                return FontLoadOutcome::Failed(with_node(
+                    FyreDiagnostic::warning(
+                        diag_codes::FONT_UNSUPPORTED_CONTAINER,
+                        format!(
+                            "Font '{family}' uses un-decoded WOFF/WOFF2 container; GPUI requires raw SFNT (.ttf/.otf/.ttc)."
+                        ),
+                    )
+                    .with_hint(
+                        "Serve raw SFNT (.ttf/.otf/.ttc) or decode WOFF/WOFF2 in Crane before delivery.",
                     ),
-                )
-                .with_hint("Serve raw SFNT (.ttf/.otf/.ttc) or decode WOFF/WOFF2 in Crane before delivery."),
-            ));
-        }
-
-        let is_sfnt = tag == [0x00, 0x01, 0x00, 0x00]
-            || tag == b"OTTO"
-            || tag == b"true"
-            || tag == b"ttcf";
-        if !is_sfnt {
-            return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
-                diag_codes::FONT_LOAD_ERROR,
-                format!("Font '{family}' is not a valid SFNT TrueType/OpenType font container."),
-            )));
+                ));
+            }
+            Some(FontContainerKind::Ttf | FontContainerKind::Otf | FontContainerKind::Ttc) => {}
+            None => {
+                return FontLoadOutcome::Failed(with_node(FyreDiagnostic::warning(
+                    diag_codes::FONT_LOAD_ERROR,
+                    format!("Font '{family}' is not a valid SFNT TrueType/OpenType font container."),
+                )));
+            }
         }
 
         let normalized_weight = weight.clamp(100, 900);
+        let byte_len = bytes.len();
         self.faces.push(RegisteredFontFace {
             family: family.to_owned(),
             family_lower: family.to_ascii_lowercase(),
@@ -259,20 +325,35 @@ impl FyreFontRegistry {
             style,
             display,
             bytes,
+            byte_len,
             registered_with_gpui: false,
         });
         FontLoadOutcome::Loaded { family: family.to_owned(), weight: normalized_weight, style }
     }
 
-    /// Registers all pending loaded SFNT font faces with GPUI's live `cx.text_system().add_fonts(...)`.
-    pub fn flush_to_gpui(&mut self, cx: &App) -> usize {
+    /// Moves all pending raw font byte buffers out of the registry so they can be registered into
+    /// GPUI's `TextSystem` AFTER releasing any engine lock, immediately releasing up to 16 MiB per
+    /// face from `FyreFontRegistry` while retaining lightweight font-matching metadata.
+    #[must_use]
+    pub fn take_pending_gpui_fonts(&mut self) -> Vec<Cow<'static, [u8]>> {
         let mut pending: Vec<Cow<'static, [u8]>> = Vec::new();
         for face in &mut self.faces {
             if !face.registered_with_gpui {
-                pending.push(Cow::Owned(face.bytes.clone()));
+                let raw = std::mem::take(&mut face.bytes);
+                face.bytes.shrink_to_fit();
                 face.registered_with_gpui = true;
+                if !raw.is_empty() {
+                    pending.push(Cow::Owned(raw));
+                }
             }
         }
+        pending
+    }
+
+    /// Registers all pending loaded SFNT font faces with GPUI's live `cx.text_system().add_fonts(...)`
+    /// and immediately drops the raw `Vec<u8>` buffers from the registry.
+    pub fn flush_to_gpui(&mut self, cx: &App) -> usize {
+        let pending = self.take_pending_gpui_fonts();
         let count = pending.len();
         if count > 0 {
             let _ = cx.text_system().add_fonts(pending);
@@ -311,37 +392,51 @@ impl FyreFontRegistry {
             (slant_penalty, weight_dist)
         })
     }
+}
 
-    fn read_disk_cache(&self, url: &str) -> Option<Vec<u8>> {
-        let dir = self.disk_cache_dir.as_deref()?;
-        let path = font_cache_path(dir, url);
-        let bytes = fs::read(path).ok()?;
-        (bytes.len() <= MAX_FONT_BYTES).then_some(bytes)
-    }
+fn extract_url_path_extension(url: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let path_part = without_query
+        .split_once("://")
+        .map_or(without_query, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+    let last_seg = path_part.rsplit('/').next()?;
+    let (_, ext) = last_seg.rsplit_once('.')?;
+    (!ext.is_empty()).then(|| ext.to_owned())
+}
 
-    fn write_disk_cache(&self, url: &str, bytes: &[u8]) {
-        let Some(dir) = self.disk_cache_dir.as_deref() else {
-            return;
-        };
-        if bytes.len() > MAX_FONT_BYTES || fs::create_dir_all(dir).is_err() {
-            return;
+fn font_cache_path(dir: &Path, url: &str, ext: &str) -> PathBuf {
+    let safe_ext = sanitize_font_extension(ext).unwrap_or("ttf");
+    dir.join(format!("{}.{safe_ext}", sha256_hex(url.as_bytes())))
+}
+
+fn read_disk_cache_from(dir: &Path, url: &str) -> Option<Vec<u8>> {
+    for ext in ["ttf", "otf", "ttc"] {
+        let path = font_cache_path(dir, url, ext);
+        if let Ok(bytes) = fs::read(path)
+            && bytes.len() <= MAX_FONT_BYTES
+        {
+            return Some(bytes);
         }
-        let path = font_cache_path(dir, url);
-        let _ = fs::write(path, bytes);
     }
+    None
 }
 
-fn font_cache_path(dir: &Path, url: &str) -> PathBuf {
-    dir.join(format!("{}.sfnt", sha256_hex(url.as_bytes())))
+fn write_disk_cache_to(dir: &Path, url: &str, ext: &str, bytes: &[u8]) {
+    if bytes.len() > MAX_FONT_BYTES || fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = font_cache_path(dir, url, ext);
+    let _ = fs::write(path, bytes);
 }
 
-fn decode_base64_or_raw(input: &str) -> Option<Vec<u8>> {
-    let trimmed = input.trim();
-    let b64 = trimmed
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,"))
-        .map_or(trimmed, |(_, payload)| payload);
-    decode_base64(b64)
+fn decode_data_font_uri(input: &str) -> Option<Vec<u8>> {
+    let rest = input.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(";base64,")?;
+    let mime = meta.trim().to_ascii_lowercase();
+    if !mime.starts_with("font/") {
+        return None;
+    }
+    decode_base64(payload)
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -391,7 +486,7 @@ pub enum AsyncImagePhase {
     Failure(String),
 }
 
-/// Decoded image cache entry with sanitized downsampled pixel extents (`<= 4,096` px)
+/// Decoded image cache entry with pre-decode dimension bounds (`<= 4,096 × 4,096`)
 /// and optional raw [`gpui::Image`] handle for GPU texture upload.
 #[derive(Clone)]
 pub struct LoadedImageEntry {
@@ -439,8 +534,9 @@ struct ImageLruState {
     in_flight: HashSet<String>,
 }
 
-/// Bounded LRU image loader with safe URL sanitization, background off-UI-thread fetching,
-/// `data:image/*` decoding, and 4,096px downsampling cap (`SPEC.md` §10.2).
+/// Bounded LRU image loader with strict [`UrlContext::Image`] sanitization, background off-UI-thread
+/// fetching, `data:image/*` decoding (excluding `image/svg+xml`), and pre-decode 4,096px
+/// decompression-bomb cap (`SPEC.md` §10.2).
 pub struct FyreImageLoader {
     state: Arc<Mutex<ImageLruState>>,
     fetcher: Mutex<Option<Arc<dyn FyreImageResourceFetcher>>>,
@@ -495,8 +591,8 @@ impl FyreImageLoader {
     }
 
     /// Non-blocking UI-thread phase query: returns cached entries immediately, decodes inline
-    /// `data:image/*;base64,...` URIs, and dispatches any remote `fetcher` work onto a background
-    /// OS thread so rendering NEVER stalls on I/O (`SPEC.md` §10.2).
+    /// raster `data:image/*;base64,...` URIs, and dispatches any remote `fetcher` work onto a
+    /// background OS thread so rendering NEVER stalls on I/O (`SPEC.md` §10.2).
     pub fn resolve_phase_nonblocking(
         &self,
         node_id: FyreNodeId,
@@ -504,8 +600,13 @@ impl FyreImageLoader {
         diags: &mut Vec<FyreDiagnostic>,
         on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> AsyncImagePhase {
-        let Some(safe_url) = SafeAttributes::safe_url(node_id, "src", Some(raw_url), true, diags)
-        else {
+        let Some(safe_url) = SafeAttributes::safe_url_for_context(
+            node_id,
+            "src",
+            Some(raw_url),
+            UrlContext::Image,
+            diags,
+        ) else {
             return AsyncImagePhase::Failure("Unsafe or invalid image URL".to_owned());
         };
         {
@@ -520,9 +621,13 @@ impl FyreImageLoader {
             }
         }
 
-        // Handle inline `data:image/...;base64,...` directly without blocking network I/O.
-        if let Some(entry) = decode_data_image_uri(&safe_url, self.max_edge_px) {
-            let phase = AsyncImagePhase::Success(entry);
+        if safe_url.to_ascii_lowercase().starts_with("data:") {
+            let phase = match decode_data_image_uri(&safe_url, self.max_edge_px) {
+                Some(entry) => AsyncImagePhase::Success(entry),
+                None => AsyncImagePhase::Failure(
+                    "Invalid, disallowed, or oversized data:image payload".to_owned(),
+                ),
+            };
             self.insert_phase(safe_url, phase.clone());
             return phase;
         }
@@ -570,8 +675,13 @@ impl FyreImageLoader {
         raw_url: &str,
         diags: &mut Vec<FyreDiagnostic>,
     ) -> AsyncImagePhase {
-        let Some(safe_url) = SafeAttributes::safe_url(node_id, "src", Some(raw_url), true, diags)
-        else {
+        let Some(safe_url) = SafeAttributes::safe_url_for_context(
+            node_id,
+            "src",
+            Some(raw_url),
+            UrlContext::Image,
+            diags,
+        ) else {
             return AsyncImagePhase::Failure("Unsafe or invalid image URL".to_owned());
         };
         {
@@ -582,8 +692,13 @@ impl FyreImageLoader {
                 return existing;
             }
         }
-        if let Some(entry) = decode_data_image_uri(&safe_url, self.max_edge_px) {
-            let phase = AsyncImagePhase::Success(entry);
+        if safe_url.to_ascii_lowercase().starts_with("data:") {
+            let phase = match decode_data_image_uri(&safe_url, self.max_edge_px) {
+                Some(entry) => AsyncImagePhase::Success(entry),
+                None => AsyncImagePhase::Failure(
+                    "Invalid, disallowed, or oversized data:image payload".to_owned(),
+                ),
+            };
             self.insert_phase(safe_url, phase.clone());
             return phase;
         }
@@ -613,6 +728,24 @@ fn insert_phase_locked(st: &mut ImageLruState, key: String, phase: AsyncImagePha
     st.entries.insert(key, phase);
 }
 
+fn validate_predecode_dimensions(raw_w: u32, raw_h: u32, max_edge_px: u32) -> Result<(), String> {
+    if raw_w == 0 || raw_h == 0 {
+        return Err("Image has zero width or height".to_owned());
+    }
+    if raw_w > max_edge_px || raw_h > max_edge_px {
+        return Err(format!(
+            "Image dimensions {raw_w}x{raw_h} exceed pre-decode cap ({max_edge_px}x{max_edge_px})"
+        ));
+    }
+    let max_pixels = u64::from(max_edge_px).saturating_mul(u64::from(max_edge_px));
+    if u64::from(raw_w).saturating_mul(u64::from(raw_h)) > max_pixels {
+        return Err(format!(
+            "Image pixel area ({raw_w}x{raw_h}) exceeds pre-decode cap"
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_and_build_phase(
     fetcher: &dyn FyreImageResourceFetcher,
     safe_url: &str,
@@ -621,36 +754,47 @@ fn fetch_and_build_phase(
     match fetcher.fetch_image_data(safe_url, MAX_IMAGE_BYTES) {
         Ok(res) => {
             if res.data.len() > MAX_IMAGE_BYTES {
-                AsyncImagePhase::Failure("Image exceeded 32 MiB size cap".to_owned())
-            } else {
-                let mime = res.mime_type.unwrap_or_else(|| sniff_image_mime(&res.data).to_owned());
-                let (raw_w, raw_h) = probe_image_dimensions(&res.data).unwrap_or((256, 256));
-                let (w, h, downsampled) = clamp_dimensions(raw_w, raw_h, max_edge_px);
-                let bytes_len = res.data.len();
-                let gpui_image = detect_gpui_image_format(&mime, &res.data)
-                    .map(|fmt| Arc::new(GpuiImage::from_bytes(fmt, res.data)));
-                AsyncImagePhase::Success(LoadedImageEntry {
-                    url: safe_url.to_owned(),
-                    mime_type: mime,
-                    width: w,
-                    height: h,
-                    downsampled,
-                    bytes_len,
-                    gpui_image,
-                })
+                return AsyncImagePhase::Failure("Image exceeded 32 MiB size cap".to_owned());
             }
+            let mime = res.mime_type.unwrap_or_else(|| sniff_image_mime(&res.data).to_owned());
+            if mime.eq_ignore_ascii_case("image/svg+xml") {
+                return AsyncImagePhase::Failure(
+                    "Rejected untrusted image/svg+xml in AsyncImage".to_owned(),
+                );
+            }
+            let (raw_w, raw_h) = probe_image_dimensions(&res.data).unwrap_or((256, 256));
+            if let Err(err) = validate_predecode_dimensions(raw_w, raw_h, max_edge_px) {
+                return AsyncImagePhase::Failure(err);
+            }
+            let (w, h, downsampled) = clamp_dimensions(raw_w, raw_h, max_edge_px);
+            let bytes_len = res.data.len();
+            let gpui_image = detect_gpui_image_format(&mime, &res.data)
+                .map(|fmt| Arc::new(GpuiImage::from_bytes(fmt, res.data)));
+            AsyncImagePhase::Success(LoadedImageEntry {
+                url: safe_url.to_owned(),
+                mime_type: mime,
+                width: w,
+                height: h,
+                downsampled,
+                bytes_len,
+                gpui_image,
+            })
         }
         Err(err) => AsyncImagePhase::Failure(err),
     }
 }
 
-/// Decodes a `data:image/<subtype>;base64,<payload>` URI into a ready [`LoadedImageEntry`].
+/// Decodes a safe raster `data:image/<subtype>;base64,<payload>` URI into a ready [`LoadedImageEntry`],
+/// rejecting `image/svg+xml` and oversized (> `max_edge_px`) decompression bombs before decode.
 #[must_use]
 pub fn decode_data_image_uri(uri: &str, max_edge_px: u32) -> Option<LoadedImageEntry> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(";base64,")?;
     let mime = meta.trim().to_ascii_lowercase();
-    if !mime.starts_with("image/") {
+    if !matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+    ) {
         return None;
     }
     let bytes = decode_base64(payload)?;
@@ -658,6 +802,9 @@ pub fn decode_data_image_uri(uri: &str, max_edge_px: u32) -> Option<LoadedImageE
         return None;
     }
     let (raw_w, raw_h) = probe_image_dimensions(&bytes).unwrap_or((128, 128));
+    if validate_predecode_dimensions(raw_w, raw_h, max_edge_px).is_err() {
+        return None;
+    }
     let (w, h, downsampled) = clamp_dimensions(raw_w, raw_h, max_edge_px);
     let bytes_len = bytes.len();
     let gpui_image = detect_gpui_image_format(&mime, &bytes)
@@ -712,7 +859,6 @@ fn detect_gpui_image_format(mime: &str, bytes: &[u8]) -> Option<GpuiImageFormat>
         "image/jpeg" | "image/jpg" => Some(GpuiImageFormat::Jpeg),
         "image/webp" => Some(GpuiImageFormat::Webp),
         "image/gif" => Some(GpuiImageFormat::Gif),
-        "image/svg+xml" => Some(GpuiImageFormat::Svg),
         "image/bmp" => Some(GpuiImageFormat::Bmp),
         _ => None,
     }
@@ -734,20 +880,97 @@ pub fn clamp_dimensions(w: u32, h: u32, max_edge: u32) -> (u32, u32, bool) {
     }
 }
 
-/// Inspects PNG/GIF/BMP header bytes without decoding full bitmaps (prevents OOM image bombs).
+/// Inspects PNG, GIF, JPEG, WebP, and BMP header bytes without decoding full bitmaps
+/// (prevents OOM decompression bombs before handing bytes to GPUI).
 #[must_use]
 pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG: 8-byte signature + IHDR chunk length/type + 4-byte width + 4-byte height
+    // 1. PNG: 8-byte signature + IHDR chunk length/type + 4-byte width + 4-byte height
     if bytes.len() >= 24 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         return Some((w, h));
     }
-    // GIF87a / GIF89a
+    // 2. GIF87a / GIF89a
     if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
         let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         return Some((w, h));
+    }
+    // 3. BMP (BITMAPINFOHEADER / BITMAPCOREHEADER)
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let header_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        if header_size >= 40 {
+            let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+            let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+            return Some((w, h));
+        } else if header_size == 12 {
+            let w = u32::from(u16::from_le_bytes([bytes[18], bytes[19]]));
+            let h = u32::from(u16::from_le_bytes([bytes[20], bytes[21]]));
+            return Some((w, h));
+        }
+    }
+    // 4. WebP (VP8X / VP8 / VP8L)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" {
+            let w = 1 + (u32::from(bytes[24])
+                | (u32::from(bytes[25]) << 8)
+                | (u32::from(bytes[26]) << 16));
+            let h = 1 + (u32::from(bytes[27])
+                | (u32::from(bytes[28]) << 8)
+                | (u32::from(bytes[29]) << 16));
+            return Some((w, h));
+        } else if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            return Some((w, h));
+        } else if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((w, h));
+        }
+    }
+    // 5. JPEG SOF0/SOF1/SOF2/SOF3 markers
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            ) && seg_len >= 7
+            {
+                let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                return Some((w, h));
+            }
+            i += seg_len;
+        }
     }
     None
 }

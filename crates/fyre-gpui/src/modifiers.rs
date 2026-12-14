@@ -6,11 +6,126 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use fyre_bridge::{FyreDiagnostic, FyreNodeId, GPUI_BUILTIN_MODIFIERS, diag_codes};
+use fyre_bridge::{FyreDiagnostic, FyreNodeId, diag_codes};
 use gpui::{
     DefiniteLength, Div, FontWeight, Hsla, InteractiveElement, Length, ObjectFit, Overflow, Rgba,
     SharedString, Styled, px, relative, rems,
 };
+
+/// Canonical built-in GPUI fluent modifier catalog (`SPEC.md` §6.3, VSS 1.1.0).
+pub const GPUI_BUILTIN_MODIFIERS: &[&str] = &[
+    "flex",
+    "flex_col",
+    "flex_row",
+    "flex_col_reverse",
+    "flex_row_reverse",
+    "flex_1",
+    "flex_auto",
+    "flex_none",
+    "flex_grow",
+    "flex_shrink",
+    "flex_shrink_0",
+    "flex_wrap",
+    "flex_nowrap",
+    "grid",
+    "grid_cols",
+    "gap",
+    "gap_x",
+    "gap_y",
+    "p",
+    "padding",
+    "px",
+    "py",
+    "pt",
+    "pb",
+    "pl",
+    "pr",
+    "m",
+    "margin",
+    "mx",
+    "my",
+    "mt",
+    "mb",
+    "ml",
+    "mr",
+    "w",
+    "w_full",
+    "h",
+    "h_full",
+    "size",
+    "size_full",
+    "min_w",
+    "max_w",
+    "min_h",
+    "max_h",
+    "bg",
+    "background",
+    "text_color",
+    "text_size",
+    "font_weight",
+    "font_family",
+    "italic",
+    "underline",
+    "line_through",
+    "truncate",
+    "text_left",
+    "text_center",
+    "text_right",
+    "line_height",
+    "rounded",
+    "rounded_sm",
+    "rounded_md",
+    "rounded_lg",
+    "rounded_xl",
+    "rounded_full",
+    "border",
+    "border_1",
+    "border_2",
+    "border_4",
+    "border_t_1",
+    "border_b_1",
+    "border_l_1",
+    "border_r_1",
+    "border_color",
+    "border_dashed",
+    "shadow_sm",
+    "shadow_md",
+    "shadow_lg",
+    "shadow_xl",
+    "opacity",
+    "items_start",
+    "items_center",
+    "items_end",
+    "items_baseline",
+    "justify_start",
+    "justify_center",
+    "justify_end",
+    "justify_between",
+    "justify_around",
+    "overflow_hidden",
+    "overflow_scroll",
+    "overflow_y_scroll",
+    "overflow_x_scroll",
+    "cursor_pointer",
+    "cursor_default",
+    "relative",
+    "absolute",
+    "inset_0",
+    "top",
+    "left",
+    "right",
+    "bottom",
+    "hover",
+    "on_click",
+    "sheet",
+    "fullScreenCover",
+    "searchable",
+    "overlay",
+    "fill",
+    "stroke",
+    "stroke_width",
+    "object_fit",
+];
 
 /// Maximum input byte length permitted for a style string (`SPEC.md` §6.2: 32 KiB).
 pub const MAX_STYLE_BYTES: usize = 32_768;
@@ -42,11 +157,9 @@ pub enum ModifierArg {
     Bool(bool),
     /// Identifier or enum token (e.g., `semibold`, `center`, `#38bdf8`, `.primary`).
     Ident(String),
-    /// Two-way `$binding` reference (e.g., `$showSheet`, `$query`).
-    Binding(String),
     /// Named template slot reference (e.g., `:badge`, `:header`).
     SlotRef(String),
-    /// Nested function/modifier call (e.g., `rgb(30, 41, 59)`, `px(16)`, `attr(data-bg, #111)`).
+    /// Nested function/modifier call (e.g., `rgb(30, 41, 59)`, `px(16)`, `attr(data-bg type(<color>), #111)`).
     Call { name: String, args: Vec<ModifierArg> },
     /// Named argument (`label: expr`).
     Named { label: String, value: Box<ModifierArg> },
@@ -288,13 +401,16 @@ pub struct GpuiResolvedStyle {
     pub shape_stroke_width: Option<f32>,
     pub object_fit: Option<ObjectFitVal>,
 
-    // Nested hover style & interactive bindings
+    // Nested hover style & unidirectional declarative presentation properties
     pub hover_bg: Option<Hsla>,
     pub hover_border_color: Option<Hsla>,
     pub hover_text_color: Option<Hsla>,
     pub hover_opacity: Option<f32>,
     pub on_click_event: Option<String>,
-    pub bindings: BTreeMap<String, String>,
+    pub sheet_presented: Option<bool>,
+    pub full_screen_cover_presented: Option<bool>,
+    pub searchable_text: Option<String>,
+    pub searchable_prompt: Option<String>,
     pub slot_refs: BTreeMap<String, String>,
     pub custom_tags: BTreeMap<String, String>,
 }
@@ -973,13 +1089,30 @@ fn resolve_attr_arg(
     }
     match arg {
         ModifierArg::Call { name, args } if name.eq_ignore_ascii_case("attr") => {
+            // Supports both `attr(name[, fallback])` and VSS 1.1.0 `attr(name type(<type>|*)[, fallback])`.
             let attr_name = args.first().and_then(arg_as_text);
-            let fallback = args.get(1);
+            let mut type_spec: Option<&str> = None;
+            let mut fallback: Option<&ModifierArg> = None;
+            for extra in args.iter().skip(1) {
+                match extra {
+                    ModifierArg::Call { name: fn_name, args: type_args }
+                        if fn_name.eq_ignore_ascii_case("type") =>
+                    {
+                        type_spec = type_args.first().and_then(arg_as_text);
+                    }
+                    other => {
+                        if fallback.is_none() {
+                            fallback = Some(other);
+                        }
+                    }
+                }
+            }
             if let Some(key) = attr_name {
-                // Handle `attr(name type(*), fallback)` if normalized.
                 let clean_key = key.split_whitespace().next().unwrap_or(key);
-                if let Some(val) = node_attrs.get(clean_key) {
-                    return parse_attr_value_to_arg(val);
+                if let Some(val) = node_attrs.get(clean_key)
+                    && let Some(typed) = parse_typed_attr_value(val, type_spec)
+                {
+                    return typed;
                 }
             }
             fallback
@@ -995,6 +1128,49 @@ fn resolve_attr_arg(
             value: Box::new(resolve_attr_arg(value, node_attrs, depth + 1)),
         },
         other => other.clone(),
+    }
+}
+
+fn parse_typed_attr_value(raw: &str, type_spec: Option<&str>) -> Option<ModifierArg> {
+    let trimmed = raw.trim();
+    match type_spec.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("*") | Some("<string>") => Some(parse_attr_value_to_arg(trimmed)),
+        Some("<color>") => {
+            parse_color_str(trimmed)?;
+            Some(ModifierArg::Ident(trimmed.to_owned()))
+        }
+        Some("<number>") => {
+            let n = trimmed.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some(ModifierArg::Number(n, None))
+        }
+        Some("<integer>") => {
+            let n = trimmed.parse::<i64>().ok()?;
+            Some(ModifierArg::Number(n as f64, None))
+        }
+        Some("<length>") => {
+            let arg = ModifierArg::Ident(trimmed.to_owned());
+            if parse_length_arg(&arg).is_some() {
+                Some(arg)
+            } else if let Ok(n) = trimmed.parse::<f64>()
+                && n.is_finite()
+            {
+                Some(ModifierArg::Number(n, Some("px".to_owned())))
+            } else {
+                None
+            }
+        }
+        Some("<percentage>") => {
+            let num = trimmed.strip_suffix('%')?.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some(ModifierArg::Number(num, Some("%".to_owned())))
+        }
+        Some("<ident>" | "<custom-ident>") => {
+            (!trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace))
+                .then(|| ModifierArg::Ident(trimmed.to_owned()))
+        }
+        Some("<angle>" | "<time>" | "<url>") => {
+            (!trimmed.is_empty()).then(|| ModifierArg::String(trimmed.to_owned()))
+        }
+        Some(_) => None,
     }
 }
 
@@ -1453,29 +1629,48 @@ fn apply_builtin_modifier(
             style.on_click_event = Some(ev.trim().to_owned());
         }
         "sheet" | "fullScreenCover" | "searchable" | "overlay" => {
-            // Capture `$binding` and `:slotName` arguments cleanly (`SPEC.md` §7.4).
+            // Strict unidirectional presentation modifiers (`SPEC.md` v1.2.0):
+            // Read one-way `attr(...)` / literal props + `:slotName` references ONLY;
+            // user dismissals & search edits flow strictly upward via CustomEvent/EditControl.
+            if call.args.is_empty() {
+                return err_arg("expected presentation argument or :slot reference");
+            }
             for arg in &call.args {
                 match arg {
-                    ModifierArg::Named { label, value } => match value.as_ref() {
-                        ModifierArg::Binding(b) => {
-                            style.bindings.insert(format!("{}.{}", call.name, label), b.clone());
+                    ModifierArg::Named { label, value } => match (call.name.as_str(), label.as_str(), value.as_ref()) {
+                        ("sheet", "isPresented" | "open", v) => {
+                            style.sheet_presented = Some(arg_as_bool_flag(v));
                         }
-                        ModifierArg::SlotRef(slot) => {
+                        ("fullScreenCover", "isPresented" | "open", v) => {
+                            style.full_screen_cover_presented = Some(arg_as_bool_flag(v));
+                        }
+                        ("searchable", "text" | "value", v) => {
+                            style.searchable_text =
+                                Some(arg_as_text(v).unwrap_or_default().to_owned());
+                        }
+                        ("searchable", "prompt" | "placeholder", v) => {
+                            style.searchable_prompt =
+                                Some(arg_as_text(v).unwrap_or_default().to_owned());
+                        }
+                        (_, _, ModifierArg::SlotRef(slot)) => {
                             style.slot_refs.insert(format!("{}.{}", call.name, label), slot.clone());
                         }
-                        _ => {}
+                        _ => return err_arg("unsupported named argument value"),
                     },
-                    ModifierArg::Binding(b) => {
-                        style.bindings.insert(call.name.clone(), b.clone());
-                    }
                     ModifierArg::SlotRef(slot) => {
                         style.slot_refs.insert(call.name.clone(), slot.clone());
                     }
-                    _ => return err_arg("expected $binding or :slot reference"),
+                    ModifierArg::Bool(b) if call.name == "sheet" => {
+                        style.sheet_presented = Some(*b);
+                    }
+                    ModifierArg::Bool(b) if call.name == "fullScreenCover" => {
+                        style.full_screen_cover_presented = Some(*b);
+                    }
+                    ModifierArg::String(s) | ModifierArg::Ident(s) if call.name == "searchable" => {
+                        style.searchable_text = Some(s.clone());
+                    }
+                    _ => return err_arg("expected one-way attr(...), boolean/text value, or :slot reference"),
                 }
-            }
-            if call.args.is_empty() {
-                return err_arg("expected binding or slot argument");
             }
         }
         // Context-specific VSS §11 shape modifiers:
@@ -1626,6 +1821,17 @@ pub fn arg_as_text(arg: &ModifierArg) -> Option<&str> {
     match arg {
         ModifierArg::String(s) | ModifierArg::Ident(s) => Some(s.as_str()),
         _ => None,
+    }
+}
+
+fn arg_as_bool_flag(arg: &ModifierArg) -> bool {
+    match arg {
+        ModifierArg::Bool(b) => *b,
+        ModifierArg::Number(n, _) => *n != 0.0,
+        ModifierArg::String(s) | ModifierArg::Ident(s) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "open")
+        }
+        _ => false,
     }
 }
 
@@ -1788,7 +1994,6 @@ enum Token {
     Ident(String),
     Number(f64, Option<String>),
     Str(String),
-    Binding(String),
     SlotRef(String),
     Dot,
     LParen,
@@ -1922,16 +2127,27 @@ fn lex_modifiers(src: &str) -> Result<Vec<Token>, String> {
                 }
             }
             b'$' => {
-                let start = i + 1;
-                let mut end = start;
-                while end < len && is_ident_cont(bytes[end]) {
-                    end += 1;
+                return Err(
+                    "Two-way '$' binding syntax is forbidden in VML 2.1.0 / VSS 1.1.0; use one-way attr(...) + CustomEvent/EditControl."
+                        .to_owned(),
+                );
+            }
+            b'<' => {
+                // Angle-bracketed VSS 1.1.0 `attr(..., type(<color>))` type token.
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                    i += 1;
                 }
-                if end == start {
-                    return Err("Expected identifier after '$' binding prefix.".to_owned());
+                if bytes.get(i) != Some(&b'>') || i <= start + 1 {
+                    return Err("Malformed angle-bracketed type token in modifier string.".to_owned());
                 }
-                out.push(Token::Binding(src[start..end].to_owned()));
-                i = end;
+                i += 1;
+                out.push(Token::Ident(src[start..i].to_owned()));
+            }
+            b'*' => {
+                out.push(Token::Ident("*".to_owned()));
+                i += 1;
             }
             b'"' | b'\'' => {
                 let (s, next) = lex_string(src, i)?;
@@ -1963,8 +2179,9 @@ fn lex_modifiers(src: &str) -> Result<Vec<Token>, String> {
                 }
                 out.push(Token::Ident(src[start..i].to_owned()));
             }
-            other => {
-                return Err(format!("Unexpected character '{}' in modifier string.", other as char));
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or('\u{FFFD}');
+                return Err(format!("Unexpected character '{ch}' in modifier string."));
             }
         }
     }
@@ -1979,20 +2196,24 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), String> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
-            if i + 1 >= bytes.len() {
+            i += 1;
+            if i >= bytes.len() {
                 return Err("Unterminated escape in modifier string literal.".to_owned());
             }
-            i += 1;
-            match bytes[i] {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'"' => out.push('"'),
-                b'\'' => out.push('\''),
-                b'\\' => out.push('\\'),
-                other => out.push(other as char),
+            let escaped = src[i..]
+                .chars()
+                .next()
+                .ok_or_else(|| "Invalid UTF-8 in escape sequence.".to_owned())?;
+            match escaped {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                '\\' => out.push('\\'),
+                other => out.push(other),
             }
-            i += 1;
+            i += escaped.len_utf8();
             continue;
         }
         if b == quote {
@@ -2131,6 +2352,15 @@ impl Parser {
                 }
                 let arg = self.parse_arg(depth + 1)?;
                 args.push(arg);
+                // Support VSS 1.1.0 space-separated `type(<type>|*)` inside `attr(name type(<color>), #fff)`.
+                if name.eq_ignore_ascii_case("attr")
+                    && args.len() == 1
+                    && matches!(self.peek(), Some(Token::Ident(id)) if id.eq_ignore_ascii_case("type"))
+                    && matches!(self.peek_at(1), Some(Token::LParen))
+                {
+                    let type_arg = self.parse_arg(depth + 1)?;
+                    args.push(type_arg);
+                }
                 if matches!(self.peek(), Some(Token::Comma)) {
                     self.pos += 1;
                 } else {
@@ -2181,10 +2411,6 @@ impl Parser {
             Token::Str(s) => {
                 self.pos += 1;
                 Some(ModifierArg::String(s))
-            }
-            Token::Binding(b) => {
-                self.pos += 1;
-                Some(ModifierArg::Binding(b))
             }
             Token::SlotRef(slot) => {
                 self.pos += 1;

@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/fyre-bridge",
     "crates/fyre-gpui",
     "crates/fyre-location",
     "crates/fyre-motion",
@@ -19,7 +18,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 gpui = "0.2.2"
-fyre-bridge = { path = "crates/fyre-bridge" }
+fyre-bridge = { version = "0.3.0", git = "https://github.com/fyre-project/fyre-bridge-rs.git", tag = "v0.3.0" }
 fyre-gpui = { path = "crates/fyre-gpui" }
 fyre-location = { path = "crates/fyre-location" }
 fyre-motion = { path = "crates/fyre-motion" }

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use fyre_bridge::{
     FyreControlState, FyreDiagnostic, FyreInputEvent, FyreInteractionStates, FyreNodeId, FyreTabId,
-    GeometrySnapshot,
+    GeometrySnapshot, utf8_byte_offset_to_utf16,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, CursorStyle, ElementId, FocusHandle, FontWeight, Hsla,
@@ -66,6 +66,19 @@ impl TextInputState {
     #[must_use]
     pub fn char_len(&self) -> usize {
         self.text.chars().count()
+    }
+
+    /// Computes UTF-16 code-unit `(selection_start, selection_end)` for wire `FyreControlState::Text`.
+    #[must_use]
+    pub fn selection_utf16(&self) -> (i32, i32) {
+        if self.select_all {
+            let end = utf8_byte_offset_to_utf16(&self.text, self.text.len());
+            (0, end)
+        } else {
+            let byte_idx = self.byte_index_for_char(self.cursor);
+            let pos = utf8_byte_offset_to_utf16(&self.text, byte_idx);
+            (pos, pos)
+        }
     }
 
     fn byte_index_for_char(&self, char_idx: usize) -> usize {
@@ -677,12 +690,17 @@ pub fn render_form_control_leaf(
                 Some(FyreControlState::Checked(b)) => *b,
                 _ => {
                     node.interaction_states.contains(FyreInteractionStates::CHECKED)
+                        || node.aria.checked == Some(crate::safe_attributes::AriaChecked::True)
                         || SafeAttributes::explicit_bool(&node.attributes, "checked", false)
                         || SafeAttributes::explicit_bool(&node.attributes, "isOn", false)
                 }
             };
-            let label =
-                node.attr("label").map(str::to_owned).unwrap_or_else(|| node_text.to_owned());
+            let is_mixed = node.aria.checked == Some(crate::safe_attributes::AriaChecked::Mixed);
+            let label = node
+                .attr("label")
+                .or(node.aria.label.as_deref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| node_text.to_owned());
             let is_radio = node.tag == "Radio";
 
             let indicator_el: AnyElement = match node.tag.as_str() {
@@ -727,7 +745,8 @@ pub fn render_form_control_leaf(
                     ring.into_any_element()
                 }
                 _ => {
-                    // Crisp Checkbox box with checkmark when checked.
+                    // Crisp Checkbox box with checkmark (or indeterminate dash for aria-checked="mixed").
+                    let active_visual = checked || is_mixed;
                     let mut box_el = div()
                         .flex()
                         .items_center()
@@ -735,13 +754,15 @@ pub fn render_form_control_leaf(
                         .size(px(18.0))
                         .rounded(px(4.0))
                         .border_1()
-                        .border_color(if checked { palette.accent } else { palette.border })
-                        .bg(if checked { palette.accent } else { palette.surface_bg })
+                        .border_color(if active_visual { palette.accent } else { palette.border })
+                        .bg(if active_visual { palette.accent } else { palette.surface_bg })
                         .text_size(px(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.accent_text)
                         .flex_shrink_0();
-                    if checked {
+                    if is_mixed {
+                        box_el = box_el.child("−");
+                    } else if checked {
                         box_el = box_el.child("✓");
                     }
                     box_el.into_any_element()
@@ -792,6 +813,7 @@ pub fn render_form_control_leaf(
                         FyreInputEvent::EditControl {
                             node_id: nid,
                             state: FyreControlState::Checked(next_checked),
+                            edit_revision: 0,
                         },
                         w,
                         cx,
@@ -809,7 +831,7 @@ pub fn render_form_control_leaf(
                         SafeAttributes::finite_f64(
                             node.id,
                             "value",
-                            node.attr("value"),
+                            node.attr("value").or_else(|| node.attr("aria-valuenow")),
                             min_v,
                             attr_diags,
                         )
@@ -945,6 +967,7 @@ pub fn render_form_control_leaf(
                                     Some(max_v),
                                     (step > 0.0).then_some(step),
                                 ),
+                                edit_revision: 0,
                             },
                             w,
                             cx,
@@ -980,6 +1003,7 @@ pub fn render_form_control_leaf(
                                         Some(max_v),
                                         (step > 0.0).then_some(step),
                                     ),
+                                    edit_revision: 0,
                                 },
                                 w,
                                 cx,
@@ -1067,6 +1091,7 @@ pub fn render_form_control_leaf(
                                     Some(max_v),
                                     Some(eff_step),
                                 ),
+                                edit_revision: 0,
                             },
                             w,
                             cx,
@@ -1086,6 +1111,7 @@ pub fn render_form_control_leaf(
                                     Some(max_v),
                                     Some(eff_step),
                                 ),
+                                edit_revision: 0,
                             },
                             w,
                             cx,
@@ -1271,6 +1297,7 @@ pub fn render_form_control_leaf(
                                         state: FyreControlState::single_selection(
                                             val_clone.clone(),
                                         ),
+                                        edit_revision: 0,
                                     },
                                     w,
                                     cx,
@@ -1320,12 +1347,22 @@ pub fn render_form_control_leaf(
             });
 
             let on_change_in = Arc::clone(&callbacks.on_input);
+            let st_for_sel = Arc::clone(&state_arc);
             let on_change = Arc::new(move |next: String, w: &mut Window, cx: &mut App| {
+                let (sel_start, sel_end) = st_for_sel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .selection_utf16();
                 on_change_in(
                     tab_id,
                     FyreInputEvent::EditControl {
                         node_id: nid,
-                        state: FyreControlState::text(next),
+                        state: FyreControlState::Text {
+                            value: next,
+                            selection_start: Some(sel_start),
+                            selection_end: Some(sel_end),
+                        },
+                        edit_revision: 0,
                     },
                     w,
                     cx,

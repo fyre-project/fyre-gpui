@@ -8,29 +8,91 @@
 //!   `fyre-notifications`) and are NEVER linked here.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fyre_bridge::{FyreCapabilityProvider, JsonValue, write_json_string};
+use fyre_bridge::{
+    FyreCapabilityProvider, JsonValue, UrlContext, capability_ids, sanitize_url, write_json_string,
+};
 use gpui::{App, ClipboardItem, PathPromptOptions};
 
-/// Canonical capability ID for clipboard access.
-pub const CAP_CLIPBOARD: &str = "fyre.clipboard";
-/// Canonical capability ID for user-initiated document/file picker.
-pub const CAP_FILE_PICKER: &str = "fyre.filePicker";
-/// Canonical capability ID for desktop share / URL dispatch.
-pub const CAP_SHARE: &str = "fyre.share";
+/// Canonical capability ID for clipboard access (`fyre.clipboard`).
+pub const CAP_CLIPBOARD: &str = capability_ids::CLIPBOARD;
+/// Canonical capability ID for user-initiated document/file picker (`fyre.filePicker`).
+pub const CAP_FILE_PICKER: &str = capability_ids::FILE_PICKER;
+/// Canonical capability ID for desktop share / URL dispatch (`fyre.share`).
+pub const CAP_SHARE: &str = capability_ids::SHARE;
+
+/// Shared interior state of [`InjectableFilePickerBackend`] populated directly by
+/// `cx.prompt_for_paths` (never dropped into a throwaway `Arc`).
+#[derive(Debug, Default, Clone)]
+pub struct FilePickerState {
+    pub paths: Vec<PathBuf>,
+    pub cancelled: bool,
+}
+
+/// Canonical file entry returned by `fyre.filePicker` (`pick`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePickerEntry {
+    pub name: String,
+    pub uri: String,
+    pub mime_type: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// Canonical outcome returned by [`FilePickerBackend::pick_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePickerOutcome {
+    pub files: Vec<FilePickerEntry>,
+    pub cancelled: bool,
+}
 
 /// Queued native GPUI `App` side-effect produced by a Layer-2 capability invocation.
-/// Flushed safely on the GPUI main thread (`FyreCapabilityRegistry::flush_gpui_actions`)
-/// without risking re-entrant `AppCell` borrows.
+/// Drained while holding the engine lock and flushed AFTER releasing the lock
+/// (`flush_gpui_actions_list`) so re-entrant callbacks can never deadlock.
 pub enum GpuiCapabilityAction {
     WriteClipboard(String),
     OpenUrl(String),
     PromptForPaths {
         multiple: bool,
-        target: Arc<InjectableFilePickerBackend>,
+        target: Arc<Mutex<FilePickerState>>,
     },
+}
+
+/// Flushes a previously drained list of [`GpuiCapabilityAction`]s on the GPUI main thread.
+///
+/// MUST be invoked without holding the [`crate::FyreEngine`] mutex so GPUI callbacks cannot deadlock.
+pub fn flush_gpui_actions_list(actions: Vec<GpuiCapabilityAction>, cx: &mut App) {
+    for action in actions {
+        match action {
+            GpuiCapabilityAction::WriteClipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            GpuiCapabilityAction::OpenUrl(url) => {
+                let _ = RecordingShareBackend::open_url_in_gpui(&url, cx);
+            }
+            GpuiCapabilityAction::PromptForPaths { multiple, target } => {
+                let fut = InjectableFilePickerBackend::prompt_gpui_paths(multiple, cx);
+                cx.spawn(async move |_cx| {
+                    let result = fut.await;
+                    let mut state = target
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match result {
+                        Some(paths) if !paths.is_empty() => {
+                            state.paths = paths;
+                            state.cancelled = false;
+                        }
+                        _ => {
+                            state.paths.clear();
+                            state.cancelled = true;
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+    }
 }
 
 /// Registry of active [`FyreCapabilityProvider`] instances wired to `crane_mock_host_set_capability_hook`.
@@ -39,6 +101,7 @@ pub struct FyreCapabilityRegistry {
     providers: BTreeMap<String, Arc<dyn FyreCapabilityProvider>>,
     pending_actions: Arc<Mutex<Vec<GpuiCapabilityAction>>>,
     clipboard_backend: Option<Arc<InMemoryClipboardBackend>>,
+    file_picker_backend: Option<Arc<InjectableFilePickerBackend>>,
 }
 
 impl FyreCapabilityRegistry {
@@ -59,6 +122,7 @@ impl FyreCapabilityRegistry {
             providers: BTreeMap::new(),
             pending_actions,
             clipboard_backend: Some(Arc::clone(&clipboard)),
+            file_picker_backend: Some(Arc::clone(&file_picker)),
         };
         reg.register(Arc::new(GpuiClipboardCapability::new(clipboard)));
         reg.register(Arc::new(GpuiFilePickerCapability::new(file_picker)));
@@ -66,35 +130,29 @@ impl FyreCapabilityRegistry {
         reg
     }
 
-    /// Synchronizes the OS clipboard into the built-in clipboard backend and flushes all queued
-    /// GPUI `App` side-effects (`write_to_clipboard`, `open_url`, `prompt_for_paths`).
+    /// Returns a handle to the built-in file picker backend (useful for inspecting or injecting paths).
+    #[must_use]
+    pub fn file_picker_backend(&self) -> Option<Arc<InjectableFilePickerBackend>> {
+        self.file_picker_backend.clone()
+    }
+
+    /// Atomically drains all queued [`GpuiCapabilityAction`]s so the caller can release any
+    /// engine lock BEFORE invoking [`flush_gpui_actions_list`].
+    #[must_use]
+    pub fn take_pending_gpui_actions(&self) -> Vec<GpuiCapabilityAction> {
+        let mut guard = self
+            .pending_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+
+    /// Drains and flushes all queued GPUI `App` side-effects (`write_to_clipboard`, `open_url`,
+    /// `prompt_for_paths`). Callers holding an engine mutex should prefer
+    /// [`Self::take_pending_gpui_actions`] followed by [`flush_gpui_actions_list`] after unlocking.
     pub fn flush_gpui_actions(&self, cx: &mut App) {
-        let actions: Vec<GpuiCapabilityAction> = {
-            let mut guard = self
-                .pending_actions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
-        };
-        for action in actions {
-            match action {
-                GpuiCapabilityAction::WriteClipboard(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-                GpuiCapabilityAction::OpenUrl(url) => {
-                    let _ = RecordingShareBackend::open_url_in_gpui(&url, cx);
-                }
-                GpuiCapabilityAction::PromptForPaths { multiple, target } => {
-                    let fut = InjectableFilePickerBackend::prompt_gpui_paths(multiple, cx);
-                    cx.spawn(async move |_cx| {
-                        if let Some(paths) = fut.await {
-                            target.set_paths(paths);
-                        }
-                    })
-                    .detach();
-                }
-            }
-        }
+        let actions = self.take_pending_gpui_actions();
+        flush_gpui_actions_list(actions, cx);
     }
 
     /// Pulls the latest OS clipboard text from GPUI into the built-in clipboard capability backend.
@@ -234,8 +292,12 @@ impl GpuiClipboardCapability {
 }
 
 impl FyreCapabilityProvider for GpuiClipboardCapability {
-    fn capability_id(&self) -> &'static str {
+    fn capability_id(&self) -> &str {
         CAP_CLIPBOARD
+    }
+
+    fn supported_methods(&self) -> &[&str] {
+        &["read", "write"]
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
@@ -273,20 +335,21 @@ impl FyreCapabilityProvider for GpuiClipboardCapability {
 
 /// Injectable file-picker backend (`cx.prompt_for_paths` adapter or deterministic test double).
 pub trait FilePickerBackend: Send + Sync {
-    fn pick_files(&self, accept: &[String], multiple: bool) -> Result<Vec<PathBuf>, String>;
+    fn pick_files(&self, accept: &[String], multiple: bool) -> Result<FilePickerOutcome, String>;
 }
 
-/// Deterministic injectable file-picker backend (can be fed results from `cx.prompt_for_paths`).
+/// Deterministic injectable file-picker backend backed by shared `Arc<Mutex<FilePickerState>>`
+/// so results returned by GPUI's `cx.prompt_for_paths` persist into the real backend instance.
 #[derive(Default)]
 pub struct InjectableFilePickerBackend {
-    queued_paths: Mutex<Vec<PathBuf>>,
+    state: Arc<Mutex<FilePickerState>>,
     pending_actions: Option<Arc<Mutex<Vec<GpuiCapabilityAction>>>>,
 }
 
 impl std::fmt::Debug for InjectableFilePickerBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InjectableFilePickerBackend")
-            .field("queued_paths", &self.queued_paths)
+            .field("state", &self.state)
             .finish()
     }
 }
@@ -294,18 +357,48 @@ impl std::fmt::Debug for InjectableFilePickerBackend {
 impl InjectableFilePickerBackend {
     #[must_use]
     pub fn new(paths: Vec<PathBuf>) -> Self {
-        Self { queued_paths: Mutex::new(paths), pending_actions: None }
+        let cancelled = paths.is_empty();
+        Self {
+            state: Arc::new(Mutex::new(FilePickerState { paths, cancelled })),
+            pending_actions: None,
+        }
     }
 
     #[must_use]
     fn with_action_queue(queue: Arc<Mutex<Vec<GpuiCapabilityAction>>>) -> Self {
-        Self { queued_paths: Mutex::new(Vec::new()), pending_actions: Some(queue) }
+        Self {
+            state: Arc::new(Mutex::new(FilePickerState::default())),
+            pending_actions: Some(queue),
+        }
+    }
+
+    /// Returns a clone of the shared interior [`FilePickerState`] handle.
+    #[must_use]
+    pub fn shared_state(&self) -> Arc<Mutex<FilePickerState>> {
+        Arc::clone(&self.state)
     }
 
     pub fn set_paths(&self, paths: Vec<PathBuf>) {
-        let mut guard =
-            self.queued_paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = paths;
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.cancelled = paths.is_empty();
+        guard.paths = paths;
+    }
+
+    pub fn set_cancelled(&self, cancelled: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.cancelled = cancelled;
+        if cancelled {
+            guard.paths.clear();
+        }
+    }
+
+    #[must_use]
+    pub fn current_paths(&self) -> Vec<PathBuf> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paths
+            .clone()
     }
 
     /// Triggers GPUI's native OS open-file dialog (`cx.prompt_for_paths`) for interactive desktop use.
@@ -324,24 +417,85 @@ impl InjectableFilePickerBackend {
 }
 
 impl FilePickerBackend for InjectableFilePickerBackend {
-    fn pick_files(&self, _accept: &[String], multiple: bool) -> Result<Vec<PathBuf>, String> {
-        let paths = self
-            .queued_paths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+    fn pick_files(&self, _accept: &[String], multiple: bool) -> Result<FilePickerOutcome, String> {
+        let (paths, cancelled) = {
+            let guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.paths.clone(), guard.cancelled)
+        };
         if paths.is_empty()
             && let Some(ref queue) = self.pending_actions
         {
-            let target = Arc::new(Self::default());
             let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push(GpuiCapabilityAction::PromptForPaths { multiple, target });
+            // Share `self.state` directly so `cx.prompt_for_paths` writes selected files back here!
+            q.push(GpuiCapabilityAction::PromptForPaths {
+                multiple,
+                target: Arc::clone(&self.state),
+            });
+            return Ok(FilePickerOutcome { files: Vec::new(), cancelled: true });
         }
-        if multiple { Ok(paths) } else { Ok(paths.into_iter().take(1).collect()) }
+        let selected: Vec<PathBuf> =
+            if multiple { paths } else { paths.into_iter().take(1).collect() };
+        let is_cancelled = selected.is_empty() || cancelled;
+        let files = selected.iter().map(|p| path_to_file_picker_entry(p)).collect();
+        Ok(FilePickerOutcome { files, cancelled: is_cancelled })
     }
 }
 
+fn path_to_file_picker_entry(path: &Path) -> FilePickerEntry {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let raw = path.to_string_lossy();
+    let uri = if raw.starts_with("file://") {
+        raw.into_owned()
+    } else if raw.starts_with('/') {
+        format!("file://{}", percent_encode_file_path(&raw))
+    } else {
+        format!("file:///{}", percent_encode_file_path(&raw))
+    };
+    let mime_type = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .and_then(|ext| match ext.as_str() {
+            "txt" => Some("text/plain"),
+            "md" => Some("text/markdown"),
+            "json" => Some("application/json"),
+            "pdf" => Some("application/pdf"),
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            "gif" => Some("image/gif"),
+            "svg" => Some("image/svg+xml"),
+            "csv" => Some("text/csv"),
+            _ => None,
+        })
+        .map(str::to_owned);
+    let size = std::fs::metadata(path).ok().map(|m| m.len());
+    FilePickerEntry { name, uri, mime_type, size }
+}
+
+fn percent_encode_file_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
 /// Built-in `fyre.filePicker` capability provider (`SPEC.md` §8.2).
+///
+/// Enforces user-initiated file picking ONLY; rejects directory enumeration methods
+/// (`list`, `listDirectory`, `readdir`, `scan`) with a structured error.
 pub struct GpuiFilePickerCapability {
     backend: Arc<dyn FilePickerBackend>,
 }
@@ -360,8 +514,12 @@ impl GpuiFilePickerCapability {
 }
 
 impl FyreCapabilityProvider for GpuiFilePickerCapability {
-    fn capability_id(&self) -> &'static str {
+    fn capability_id(&self) -> &str {
         CAP_FILE_PICKER
+    }
+
+    fn supported_methods(&self) -> &[&str] {
+        &["pick"]
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
@@ -375,17 +533,34 @@ impl FyreCapabilityProvider for GpuiFilePickerCapability {
                     .and_then(JsonValue::as_array)
                     .map(|arr| arr.iter().filter_map(JsonValue::as_str).map(str::to_owned).collect())
                     .unwrap_or_default();
-                let paths = self.backend.pick_files(&accept, multiple)?;
+                let outcome = self.backend.pick_files(&accept, multiple)?;
                 let mut out = String::from("{\"files\":[");
-                for (i, p) in paths.iter().enumerate() {
+                for (i, entry) in outcome.files.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    write_json_string(&mut out, &p.to_string_lossy());
+                    out.push_str("{\"name\":");
+                    write_json_string(&mut out, &entry.name);
+                    out.push_str(",\"uri\":");
+                    write_json_string(&mut out, &entry.uri);
+                    if let Some(ref mime) = entry.mime_type {
+                        out.push_str(",\"mimeType\":");
+                        write_json_string(&mut out, mime);
+                    }
+                    if let Some(size) = entry.size {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut out, ",\"size\":{size}");
+                    }
+                    out.push('}');
                 }
-                out.push_str("]}");
+                out.push_str("],\"cancelled\":");
+                out.push_str(if outcome.cancelled { "true" } else { "false" });
+                out.push('}');
                 Ok(out)
             }
+            "list" | "listDirectory" | "readdir" | "scan" => Err(format!(
+                "Directory listing method '{method}' is forbidden on {CAP_FILE_PICKER}; user-initiated 'pick' only"
+            )),
             other => Err(format!("Unsupported method '{other}' for {CAP_FILE_PICKER}")),
         }
     }
@@ -432,11 +607,10 @@ impl RecordingShareBackend {
         self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// Opens a validated `http`/`https` share URL via GPUI's native `cx.open_url`.
+    /// Opens a strictly validated `http`/`https` share URL via GPUI's native `cx.open_url`.
     pub fn open_url_in_gpui(url: &str, cx: &App) -> bool {
-        let lower = url.trim().to_ascii_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
-            cx.open_url(url.trim());
+        if let Ok(clean) = sanitize_url(url, UrlContext::Share) {
+            cx.open_url(&clean);
             true
         } else {
             false
@@ -459,6 +633,10 @@ impl ShareBackend for RecordingShareBackend {
 }
 
 /// Built-in `fyre.share` capability provider (`SPEC.md` §8.2).
+///
+/// Strictly validates `url` via [`fyre_bridge::sanitize_url`] with [`UrlContext::Share`]
+/// (`http`/`https` ONLY; rejects `file://`, `javascript:`, `vbscript:`, `intent:`, `content:`,
+/// `data:`, CRLF, backslashes, userinfo, and dot-segment traversal).
 pub struct GpuiShareCapability {
     backend: Arc<dyn ShareBackend>,
 }
@@ -477,27 +655,32 @@ impl GpuiShareCapability {
 }
 
 impl FyreCapabilityProvider for GpuiShareCapability {
-    fn capability_id(&self) -> &'static str {
+    fn capability_id(&self) -> &str {
         CAP_SHARE
+    }
+
+    fn supported_methods(&self) -> &[&str] {
+        &["share"]
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
         match method {
             "share" => {
                 let parsed = JsonValue::parse(payload_json).unwrap_or(JsonValue::Null);
+                let sanitized_url = match parsed.get("url").and_then(JsonValue::as_str) {
+                    Some(raw_url) => Some(
+                        sanitize_url(raw_url, UrlContext::Share)
+                            .map_err(|err| format!("Unsafe share URL rejected: {err}"))?,
+                    ),
+                    None => None,
+                };
                 let payload = SharePayload {
                     title: parsed.get("title").and_then(JsonValue::as_str).map(str::to_owned),
                     text: parsed.get("text").and_then(JsonValue::as_str).map(str::to_owned),
-                    url: parsed.get("url").and_then(JsonValue::as_str).map(str::to_owned),
+                    url: sanitized_url,
                 };
-                if let Some(ref url) = payload.url {
-                    let lower = url.trim().to_ascii_lowercase();
-                    if !lower.starts_with("https://") && !lower.starts_with("http://") {
-                        return Err(format!("Unsafe share URL scheme rejected: '{url}'"));
-                    }
-                }
                 self.backend.share(&payload)?;
-                Ok("{\"shared\":true}".to_owned())
+                Ok("{\"shared\":true,\"cancelled\":false}".to_owned())
             }
             other => Err(format!("Unsupported method '{other}' for {CAP_SHARE}")),
         }

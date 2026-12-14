@@ -1,4 +1,4 @@
-//! Canonical VML 2.0 (`<!doctype gpui+vml>`) fixtures for all 16 Fyre GPUI showcase routes
+//! Canonical VML 2.1.0 (`<!doctype gpui+vml>`) fixtures for all 16 Fyre GPUI showcase routes
 //! plus navigation detail / modal sub-routes (`SPEC.md` §12.2).
 
 use fyre_bridge::FyreClientProfile;
@@ -97,7 +97,7 @@ pub fn route_counter(state: &ShowcaseState) -> String {
           <Heading level="1" class="hero-title">Fyre GPUI Native Client</Heading>
           <Badge class="hero-badge">text/gpui+vml · Metal</Badge>
         </HStack>
-        <Text class="muted">Zero-DOM GPU-accelerated composable GPUI trees driven end-to-end by Crane / crane-mock v0.2.0 and VSS 1.0.</Text>
+        <Text class="muted">Zero-DOM GPU-accelerated composable GPUI trees driven end-to-end by Crane / crane-mock v0.3.0 and VSS 1.1.0.</Text>
       </VStack>
 
       <Card style=".p(20) .gap(14)">
@@ -117,14 +117,14 @@ pub fn route_counter(state: &ShowcaseState) -> String {
 
       <Grid columns="3" style=".gap(12)">
         <VStack class="metric-card">
-          <Text class="muted">Layer 1 · fyre-bridge</Text>
+          <Text class="muted">Layer 1 · fyre-bridge v0.3.0</Text>
           <Heading level="3">0 External Crates</Heading>
           <Text class="muted">FYRE_WIRE_V1 codec + libcrane_mock.a C ABI + GeometrySnapshot.</Text>
         </VStack>
         <VStack class="metric-card">
           <Text class="muted">Layer 2 · fyre-gpui</Text>
           <Heading level="3">57 GPUI Elements</Heading>
-          <Text class="muted">Composable Div/Svg/Img/Canvas/UniformList + VSS 1.0 + Focus/Scroll.</Text>
+          <Text class="muted">Composable Div/Svg/Img/Canvas/UniformList + VSS 1.1.0 + Focus/Scroll.</Text>
         </VStack>
         <VStack class="metric-card">
           <Text class="muted">Layer 3 · Privacy Isolation</Text>
@@ -140,16 +140,16 @@ pub fn route_counter(state: &ShowcaseState) -> String {
 #[must_use]
 pub fn route_desktop_native(profile: &FyreClientProfile, accept_header: &str) -> String {
     let accept_escaped = esc_xml(accept_header);
-    let gpu = esc_xml(profile.gpu.as_str());
+    let gpu = esc_xml(profile.gpu.map_or("metal", |g| g.as_str()));
     let target = esc_xml(profile.target.as_str());
     let os = esc_xml(&profile.os);
     let scheme = profile.color_scheme.as_str();
     let contrast = profile.contrast.as_str();
     let locale = esc_xml(&profile.locale);
     let scale = format!("{:.2}x", profile.scale);
-    let hz = format!("{} Hz", profile.refresh_rate);
+    let hz = format!("{} Hz", profile.refresh_rate.unwrap_or(60));
     let vp = format!("{} × {}", profile.width, profile.height);
-    let rm = if profile.reduced_motion { "reduce" } else { "no-preference" };
+    let rm = if profile.reduced_motion { "true" } else { "false" };
 
     doc(
         "Desktop Native (RFC 9110 Accept)",
@@ -219,11 +219,11 @@ pub fn route_vss() -> String {
     </style>"#;
 
     doc(
-        "View Style Sheets (VSS 1.0)",
+        "View Style Sheets (VSS 1.1.0)",
         inline_style,
         r##"      <VStack class="hero-card media-scheme-card">
         <HStack style=".items_center() .justify_between()">
-          <Heading level="1" class="hero-title">View Style Sheets (VSS 1.0)</Heading>
+          <Heading level="1" class="hero-title">View Style Sheets (VSS 1.1.0)</Heading>
           <Badge class="inline-accent-pill">@layer utilities</Badge>
         </HStack>
         <Text class="muted">Loaded from /styles/gpui.vss (text/gpui+vss) + @import /styles/tokens.vss (text/vss) + inline &lt;style&gt;.</Text>
@@ -319,7 +319,7 @@ pub fn route_buttons(state: &ShowcaseState) -> String {
     )
 }
 
-/// Route 6: `/forms` — Two-way TextField, SecureField, TextEditor, Checkbox, Toggle, Switch, Radio, Slider, Stepper, Picker.
+/// Route 6: `/forms` — Unidirectional TextField, SecureField, TextEditor, Checkbox, Toggle, Switch, Radio, Slider, Stepper, Picker.
 #[must_use]
 pub fn route_forms(state: &ShowcaseState) -> String {
     let name = esc_xml(&state.name_input);
@@ -333,8 +333,8 @@ pub fn route_forms(state: &ShowcaseState) -> String {
         "",
         &format!(
             r#"      <VStack class="hero-card">
-        <Heading level="1" class="hero-title">Forms &amp; Two-Way Native Controls</Heading>
-        <Text class="muted">Dispatches EditControl + $binding AttributeMutation events back to crane-mock.</Text>
+        <Heading level="1" class="hero-title">Forms &amp; Unidirectional Native Controls</Heading>
+        <Text class="muted">Dispatches strict unidirectional EditControl (with monotonic edit_revision) &amp; CustomEvent messages upward to crane-mock.</Text>
       </VStack>
 
       <Form style=".gap(14) .p(16) .bg(var(--surface-card)) .rounded(12) .border_1() .border_color(var(--border-subtle))">
@@ -505,32 +505,32 @@ pub fn route_collections(state: &ShowcaseState) -> String {
             </DisclosureGroup>
           </VStack>
         </Tab>
-        <Tab value="1" title="UniformList (24 items)">
+        <Tab value="1" title="UniformList (24 rich rows)">
           <UniformList style=".h(240) .p(8)">
-            <Text>Virtualized Row 01 · Metal GPU quad</Text>
-            <Text>Virtualized Row 02 · Metal GPU quad</Text>
-            <Text>Virtualized Row 03 · Metal GPU quad</Text>
-            <Text>Virtualized Row 04 · Metal GPU quad</Text>
-            <Text>Virtualized Row 05 · Metal GPU quad</Text>
-            <Text>Virtualized Row 06 · Metal GPU quad</Text>
-            <Text>Virtualized Row 07 · Metal GPU quad</Text>
-            <Text>Virtualized Row 08 · Metal GPU quad</Text>
-            <Text>Virtualized Row 09 · Metal GPU quad</Text>
-            <Text>Virtualized Row 10 · Metal GPU quad</Text>
-            <Text>Virtualized Row 11 · Metal GPU quad</Text>
-            <Text>Virtualized Row 12 · Metal GPU quad</Text>
-            <Text>Virtualized Row 13 · Metal GPU quad</Text>
-            <Text>Virtualized Row 14 · Metal GPU quad</Text>
-            <Text>Virtualized Row 15 · Metal GPU quad</Text>
-            <Text>Virtualized Row 16 · Metal GPU quad</Text>
-            <Text>Virtualized Row 17 · Metal GPU quad</Text>
-            <Text>Virtualized Row 18 · Metal GPU quad</Text>
-            <Text>Virtualized Row 19 · Metal GPU quad</Text>
-            <Text>Virtualized Row 20 · Metal GPU quad</Text>
-            <Text>Virtualized Row 21 · Metal GPU quad</Text>
-            <Text>Virtualized Row 22 · Metal GPU quad</Text>
-            <Text>Virtualized Row 23 · Metal GPU quad</Text>
-            <Text>Virtualized Row 24 · Metal GPU quad</Text>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 01 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 02 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 03 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 04 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 05 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 06 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 07 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 08 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 09 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 10 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 11 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 12 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 13 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 14 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 15 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 16 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 17 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 18 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 19 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 20 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 21 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 22 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 23 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
+            <HStack style=".items_center() .justify_between() .px(10) .py(6) .bg(var(--surface-elevated)) .border_1() .border_color(var(--border-subtle)) .rounded(6)"><Text>Virtualized Row 24 · Composable GPUI subtree</Text><Badge>Metal</Badge></HStack>
           </UniformList>
         </Tab>
       </TabView>"#
@@ -755,7 +755,7 @@ pub fn route_lifecycle(state: &ShowcaseState) -> String {
     )
 }
 
-/// Route 15: `/resiliency` — Intentional diagnostic lab (`FYRE-TAG-001/002/003`, `FYRE-MOD-001..004`, `FYRE-ATTR-001`, `FYRE-VIEW-001`, 13 WAI-ARIA attrs).
+/// Route 15: `/resiliency` — Intentional diagnostic lab (`FYRE-TAG-001/002/003`, `FYRE-MOD-001..004`, `FYRE-ATTR-001`, `FYRE-VIEW-001`, 14 WAI-ARIA attrs).
 #[must_use]
 pub fn route_resiliency() -> String {
     doc(
@@ -766,9 +766,9 @@ pub fn route_resiliency() -> String {
         <Text class="muted">Intentionally triggers FYRE-* guardrails while keeping the entire GPUI frame healthy and crash-free.</Text>
       </VStack>
 
-      <Card style=".p(16) .gap(10)" role="region" aria-label="Fault Isolation Zone" aria-labelledby="res-hdr" aria-describedby="res-desc" aria-hidden="false" aria-disabled="false" aria-selected="true" aria-checked="true" aria-expanded="true" aria-live="polite" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100" aria-valuetext="50 percent">
+      <Card style=".p(16) .gap(10)" role="region" aria-label="Fault Isolation Zone" aria-description="Interactive guardrail test zone" aria-labelledby="res-hdr" aria-describedby="res-desc" aria-hidden="false" aria-level="2" aria-disabled="false" aria-selected="true" aria-checked="true" aria-expanded="true" aria-live="polite" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100" aria-valuetext="50 percent">
         <Heading id="res-hdr" level="2">Intentional Fault Isolation Checks</Heading>
-        <Text id="res-desc" class="muted">All 13 WAI-ARIA attributes are parsed safely on this Card.</Text>
+        <Text id="res-desc" class="muted">All 14 standard WAI-ARIA attributes (role + 13 aria-*) are mapped into GPUI accessibility semantics on this Card.</Text>
 
         <ExplodingDemo />
         <UnknownFutureWidget><Text class="muted">Children of FYRE-TAG-001 unknown tag still render transparently!</Text></UnknownFutureWidget>

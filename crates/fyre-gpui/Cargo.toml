@@ -1,6 +1,6 @@
 [package]
 name = "fyre-gpui"
-description = "Native GPUI runtime and composable GPU-accelerated renderer for Fyre VML 2.0 (text/gpui+vml) and VSS 1.0 (text/gpui+vss)"
+description = "Native GPUI runtime and composable GPU-accelerated renderer for Fyre VML 2.1.0 (text/gpui+vml) and VSS 1.1.0 (text/gpui+vss)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
