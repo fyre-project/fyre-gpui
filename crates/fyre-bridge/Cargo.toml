@@ -1,0 +1,9 @@
+[package]
+name = "fyre-bridge"
+description = "Zero-dependency Fyre VML 2.0 (text/gpui+vml) and VSS 1.0 (text/gpui+vss) bridge, FYRE_WIRE_V1 codec, GeometrySnapshot, and crane-mock v0.2.0 host bindings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fyre-bridge",
+    "crates/fyre-gpui",
+    "crates/fyre-location",
+    "crates/fyre-motion",
+    "crates/fyre-notifications",
+    "crates/fyre-showcase-kit",
+    "crates/fyre-showcase-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Fyre Contributors"]
+rust-version = "1.85"
+
+[workspace.dependencies]
+gpui = "0.2.2"
+fyre-bridge = { path = "crates/fyre-bridge" }
+fyre-gpui = { path = "crates/fyre-gpui" }
+fyre-location = { path = "crates/fyre-location" }
+fyre-motion = { path = "crates/fyre-motion" }
+fyre-notifications = { path = "crates/fyre-notifications" }
+fyre-showcase-kit = { path = "crates/fyre-showcase-kit" }
