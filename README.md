@@ -89,7 +89,7 @@ Fyre GPUI translates live server-driven VML trees, atomic `RenderCommit` diffs, 
 - **VSS 1.1.0 Specification (`vss-spec`)**: https://github.com/fyre-project/vss-spec
 - **Shared Rust Bridge (`fyre-bridge-rs` v0.3.0)**: https://github.com/fyre-project/fyre-bridge-rs
 - **Shared Zig Mock Crane Engine (`crane-mock` v0.3.0)**: https://github.com/fyre-project/crane-mock (refresh vendored static libraries via `./scripts/sync-crane-mock.sh`)
-- **Crane Production Engine (`crane`)**: https://github.com/fyre-project/crane
+- **Crane Production Engine (`crane`)**: https://github.com/crana-casa/crane
 
 ## License
 
